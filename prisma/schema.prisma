@@ -1,0 +1,169 @@
+generator client {
+	provider = "prisma-client-js"
+}
+
+datasource db {
+	provider = "sqlite"
+	url      = env("DATABASE_URL")
+}
+
+model User {
+	id               String           @id @default(cuid())
+	name             String?
+	username         String           @unique
+	email            String?          @unique
+	emailVerified    DateTime?
+	image            String?
+	created_at       DateTime         @default(now())
+	accounts         Account[]
+	sessions         Session[]
+	hostedCampaigns  Campaign[]       @relation("CampaignHost")
+	characters       Character[]
+}
+
+model Campaign {
+	id              String      @id @default(cuid())
+	name            String
+	current_setting String?
+	genre           String?
+	plot            String?
+	backgroundDataUrl String?
+	status          String      @default("active")
+	encounterState  String      @default("OUT_OF_COMBAT")
+	currentTurnIndex Int        @default(0)
+	roundNumber     Int         @default(0)
+	memorySummary   String?
+	memoryUpdatedAt DateTime?
+	activeRequestId String?     @unique
+	activeRequestAt DateTime?
+	inviteCode      String      @unique
+	hostId          String?
+	host            User?       @relation("CampaignHost", fields: [hostId], references: [id], onDelete: SetNull)
+	characters      Character[]
+	messages        Message[]
+	encounterParticipants EncounterParticipant[]
+}
+
+model Character {
+	id             String   @id @default(cuid())
+	created_at     DateTime @default(now())
+	name           String
+	class          String
+	description    String?
+	portraitPrompt String?
+	portraitDataUrl String?
+	level          Int      @default(1)
+	hp_max         Int
+	hp_current     Int
+	armor_class    Int
+	strength       Int
+	dexterity      Int
+	constitution   Int
+	intelligence   Int
+	wisdom          Int
+	charisma       Int
+	userId         String?
+	user           User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+	campaign_id    String?
+	campaign       Campaign? @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+	inventoryItems InventoryItem[]
+	currency       Currency?
+	encounterParticipants EncounterParticipant[]
+}
+
+model Item {
+	id             String          @id @default(cuid())
+	name           String          @unique
+	type           String
+	baseValue      Int             @default(0)
+	statModifiers  Json            @default("{}")
+	iconDataUrl    String?
+	inventoryItems InventoryItem[]
+}
+
+model InventoryItem {
+	id          String    @id @default(cuid())
+	characterId String
+	itemId      String
+	quantity    Int       @default(1)
+	isEquipped  Boolean   @default(false)
+	slot        String?
+	character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+	item        Item      @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+	@@index([characterId])
+	@@index([itemId])
+	@@index([characterId, isEquipped, slot])
+}
+
+model EncounterParticipant {
+	id          String     @id @default(cuid())
+	campaignId  String
+	characterId String?
+	name        String
+	kind        String     @default("CHARACTER")
+	dexterity   Int
+	initiative  Int
+	hp_current  Int?
+	hp_max      Int?
+	armor_class Int?
+	isActive    Boolean    @default(true)
+	turnOrder   Int
+	campaign    Campaign   @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+	character   Character? @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+	@@index([campaignId, isActive, turnOrder])
+}
+
+model Currency {
+	id          String    @id @default(cuid())
+	characterId String    @unique
+	copper      Int       @default(0)
+	silver      Int       @default(0)
+	gold        Int       @default(0)
+	platinum    Int       @default(0)
+	character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+}
+
+model Message {
+	id          String   @id @default(cuid())
+	role        String
+	content     String
+	timestamp   DateTime @default(now())
+	campaign_id String
+	campaign    Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+}
+
+model Account {
+	id                String  @id @default(cuid())
+	userId            String
+	type              String
+	provider          String
+	providerAccountId String
+	refresh_token     String?
+	access_token      String?
+	expires_at        Int?
+	token_type        String?
+	scope             String?
+	id_token          String?
+	session_state     String?
+	user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+	@@unique([provider, providerAccountId])
+}
+
+model Session {
+	id           String   @id @default(cuid())
+	sessionToken String   @unique
+	userId       String
+	expires      DateTime
+	user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+	identifier String
+	token      String   @unique
+	expires    DateTime
+
+	@@unique([identifier, token])
+}

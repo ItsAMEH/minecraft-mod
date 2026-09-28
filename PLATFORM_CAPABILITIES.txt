@@ -1,0 +1,501 @@
+AI Dungeon Master Platform: Capabilities and Current State
+==========================================================
+Last audited: 2026-09-28
+
+CURRENT-STATE NOTE
+------------------
+The pre-Live platform has been restored to Gemini 3.5 Flash Lite. Its character,
+campaign, inventory, and session modules are present, and the database schema,
+generated Prisma Client, and eleven recorded migrations have been validated in
+sync. Character portraits, campaign backgrounds, inventory icons, and chat
+identity art are available. Remaining product limitations are listed in
+Section 13; this is a development platform and is not production-hardened.
+
+1. PRODUCT OVERVIEW
+-------------------
+This is a browser-based tabletop role-playing platform with a text-driven AI
+Dungeon Master. Players create characters, host or join campaigns, assemble a
+party of up to six characters, enter a waiting room, and play through persistent
+Gemini-generated narrative. Characters retain ability scores, equipment,
+inventory, and currency; weapon attacks use deterministic local calculations
+before their results are narrated by the DM.
+
+The main flow is sign in -> read the platform welcome -> create/select a
+character -> create a campaign or enter an invite code -> gather the party ->
+start/continue the session -> choose a setting when needed -> chat, resolve
+actions, and receive persisted loot.
+
+2. APPLICATION AND DEPENDENCIES
+-------------------------------
+The project uses:
+- Next.js 16 App Router and React 19 for pages, layouts, and route handlers.
+- TypeScript with strict checking and the @/* alias to src/*.
+- Prisma 6 with SQLite for persistence.
+- Auth.js / NextAuth v4 with the Prisma adapter and development credentials.
+- The official @google/genai SDK for Gemini requests.
+- GEMINI_IMAGE_MODEL optionally selects the image model and defaults to
+	gemini-2.5-flash-image for portraits, campaign backgrounds, and item icons.
+- Tailwind CSS utilities for the existing page styling.
+- A shared typography system: compact UI sans text, literary display headings,
+  and a spacious narrative face for Dungeon Master responses.
+- React Markdown rendering for Dungeon Master messages, including bold and
+	italic narrative formatting while player-entered text remains literal.
+- Character Status footers are stripped from chat even when Gemini omits the
+	expected horizontal-rule delimiters; parsed status remains in the side panel,
+	which briefly highlights when a new update arrives.
+- Condition metadata is removed from persisted/displayed conversation prose and
+	shown only with the relevant item in the Inventory panel. Plot/context-derived
+	character scores returned during session initialization replace stale creation
+	scores in the Character panel.
+- Plot stat extraction accepts named ability labels with or without punctuation,
+	including 1-20, 1-100, and "out of" score formats, within the character's
+	authored profile context.
+- Character, campaign, and item records now have nullable generated-art storage
+	fields for portraits, campaign backgrounds, and item icons. The Prisma migration
+	20260928230000_add_generated_artwork adds these fields without changing existing
+	character, campaign, or item data.
+- Character creation offers an appearance prompt and portrait preview; saved
+	portraits appear in expandable character entries, the session Character panel,
+	and the player's chat avatar. Active campaign cards lazily create persistent
+	background artwork from genre, setting, and plot. Inventory items lazily get
+	persistent square icons, and Dungeon Master messages use a local illustrated
+	avatar.
+- Currency is excluded from Character Status/chat and displayed in the Inventory
+	tab; first-campaign initialization requires plot-contextual starting money for
+	each character with an empty inventory when a setting or player-authored plot
+	establishes the opening context.
+- The gameplay transcript uses an internal scroll surface on viewport-height
+	larger-screen layouts so long conversations do not consume the whole page.
+- The session composer is multiline: Shift+Enter inserts a newline and plain
+	Enter submits the player action. Its height grows with the entered lines up to
+	a bounded maximum, after which the composer scrolls internally.
+- Server-owned combat encounters with persisted initiative participants,
+	turn validation, round tracking, and combat controls.
+- Persistent campaign continuity ledgers retain durable story facts while chat
+	sends the ledger plus recent turns to Gemini for bounded prompt size.
+- Player-authored opening plots remain complete in campaign data and AI context;
+	the session header displays a compact summary instead of the full premise. A
+	complete player-authored context/story now resumes from its final event rather
+	than restarting as a generic opening. Explicit labeled STR, DEX, CON/END,
+	INT, WIS, or CHA values in that story override Create Character scores,
+	persist to the Character row at session initialization, and therefore drive
+	later prompts and deterministic rules. Plot/story-established possessions,
+	needs, affiliations, materials, and constraints also shape personalized
+	starter items even when the Character creation concept did not mention them;
+	plot-established item details take precedence over generic concept guidance.
+
+Available package scripts:
+- npm.cmd run dev: start the Next.js development server.
+- npm.cmd run build: create a production build.
+- npm.cmd run start: serve a production build.
+- npm.cmd run lint: run ESLint.
+
+There is no dedicated test script in package.json.
+
+3. AUTHENTICATION
+-----------------
+The Auth.js handler is src/app/api/auth/[...nextauth]/route.ts and is exposed
+for GET and POST requests. The shared options are in src/lib/auth.ts.
+
+The configured credentials provider is development-only:
+- It accepts a non-empty username; it does not verify a password.
+- It trims the username and looks up User.username.
+- It creates a User when no matching username exists.
+- It puts the durable user ID in the JWT and exposes it as session.user.id.
+- The Prisma adapter is configured for the Auth.js database models.
+
+The sign-in endpoint is /api/auth/signin. This is not production-grade identity:
+there is no password verification, OAuth configuration, email verification,
+rate limiting, or production authentication hardening documented in this code.
+The sign-in endpoint is /api/auth/signin. This is not production-grade identity:
+there is no password verification, OAuth configuration, email verification,
+rate limiting, or production authentication hardening documented in this code.
+
+The shared AccountControls client component displays the signed-in name, a
+sign-out button, and links to the front page, characters, lobby, and active
+campaigns. The lobby tab is also marked active on /join. The active-campaigns
+destination currently has no page implementation.
+The shared AccountControls client component displays the signed-in name, a
+sign-out button, and links to the front page, characters, lobby, and active
+campaigns. The lobby tab is also marked active on /join.
+
+Pages and server actions that contain authentication checks use the session user
+Pages and server actions use the session user ID for ownership checks. The home
+page routes signed-out users to sign-in and introduces the platform's create,
+gather, and play loop with links into character and lobby workflows. Campaign
+counts are intentionally kept on Active Campaigns rather than the welcome page.
+
+4. DATABASE AND OWNERSHIP MODEL
+-------------------------------
+The current Prisma schema defines these models:
+- User: username and optional Auth.js profile fields; owns characters and hosted
+	campaigns and is related to provider accounts and sessions.
+- Campaign: name, optional setting/genre/plot, active/closed status, unique invite
+	code, optional host, optional generated background image, party characters, and
+	messages.
+- Character: owner, optional campaign assignment, name/class/level, current and
+	maximum HP, armor class, optional character concept description, and six ability scores.
+- Character also stores an optional portrait prompt and generated portrait image.
+- Item: reusable catalog entry with type, copper base value, JSON stat modifiers,
+	and an optional generated icon image.
+- InventoryItem: character-owned item instance with quantity, equipped state,
+	and equipment slot.
+- Currency: one balance per character with copper, silver, gold, and platinum.
+- Message: campaign-scoped role/content/timestamp transcript entry.
+- Account, Session, VerificationToken: Auth.js adapter records.
+
+SQLite is configured through DATABASE_URL. The documented local path is
+file:./dev.db, with the database file under prisma/dev.db in this workspace.
+
+Campaign ownership is represented by Campaign.hostId. Character ownership is
+represented by Character.userId. Character.campaign_id is optional so a
+character can exist without being assigned to a campaign. Campaign and character
+relations are used by server-side authorization filters.
+
+InventoryItem and Currency cascade with character deletion. Item is a global
+catalog shared by character inventories. Item type is stored as text for SQLite
+compatibility and validated as WEAPON, ARMOR, CONSUMABLE, or MISC in code.
+statModifiers is JSON and can define ability bonuses, armor AC, maximum Dexterity
+bonus, shield bonus, attack bonus, weapon ability, damage notation, condition,
+and 0-100 durability.
+
+Character.description stores the optional character concept used by the opening
+scene and tailored starter-item generation. New characters may leave it empty;
+the Dungeon Master falls back to campaign plot, class, and ability context.
+
+The source schema matches the eleven current migrations. Prisma Client was
+regenerated after adding generated-art storage, and the local SQLite database
+reports all migrations applied.
+
+5. CHARACTER PAGES AND CHARACTER DATA
+-------------------------------------
+The character creation form exists at /create-character. It asks for:
+- Character name, class, and an optional concept description of up to 500 characters.
+- Strength, Dexterity, Constitution, Intelligence, Wisdom, and Charisma.
+- Each score is presented as a number from 1 to 20 with a default of 10.
+
+The form imports createCharacter from src/app/actions/createCharacter.ts. The
+server action requires authentication, validates a non-empty name/class and six
+integer ability scores in the 1-20 range, then stores a level-one character with
+10 maximum/current HP and AC 10. An empty concept is stored as blank; the Dungeon
+Master derives cautiously from campaign plot, class, and abilities. It connects
+the character to the signed-in user and redirects to /characters.
+
+The /characters page contains code to:
+- Require an authenticated user.
+- List that user's characters newest-first.
+- Show level, class, HP, AC, and whether each character is unassigned or assigned.
+- Link an unassigned character into a campaign selection URL.
+- Link an assigned character to its campaign waiting room when that campaign is
+	active.
+- Offer a delete action.
+
+The page imports AccountControls for signed-in identity/navigation and
+deleteCharacter for character removal. The delete action verifies ownership
+before deleting and redirects back to /characters.
+
+The creation form can generate and save a portrait from a player-authored
+appearance prompt. Character entries show portraits and expand inline to reveal
+all six ability scores and the concept text.
+
+6. CAMPAIGN SERVER ACTIONS
+-------------------------
+src/app/actions/campaignActions.ts contains server-side campaign operations:
+
+Invite code generation:
+- Produces six uppercase alphanumeric characters using node:crypto randomInt.
+- Campaign creation retries unique-code collisions up to five attempts.
+
+Campaign creation:
+- Requires an authenticated user and a non-empty campaign name.
+- Accepts optional setting, genre, plot, and an optional selected character ID.
+- Finds an owned, unassigned host character; when a specific ID was selected,
+	it must be available and owned by the signed-in user.
+- Creates the campaign and connects the host character in one transaction.
+- Redirects to /waiting-room?id=CAMPAIGN_ID after success.
+
+The campaign records its setting, genre, and optional opening plot. These values
+are included in the initial DM prompt and recap context.
+
+Joining and invite validation:
+- verifyInviteCode normalizes to uppercase and requires exactly six letters or
+	digits. It returns errors for malformed, unknown, or full campaigns.
+- A campaign is considered full at six characters.
+- joinCampaign requires an authenticated user, existing campaign, available
+	party slot, and a character owned by the user that is not already assigned.
+- A successful join assigns the character and redirects to the waiting room.
+
+Campaign lifecycle:
+- closeCampaign is restricted to the host of an active campaign. It marks the
+	campaign closed and unassigns its characters in a transaction.
+- leaveCampaign removes the signed-in user's character from that campaign.
+- Both actions redirect to /lobby after success.
+
+Lobby UI:
+- /lobby requires authentication and shows distinct create-campaign and
+	join-by-invite-code paths.
+- When an invite code is present, the campaign and party count are shown and the
+	user can assign one of their unassigned characters.
+- Campaign creation accepts an optional chosen character; otherwise the server
+	action assigns the user's newest unassigned character when available.
+- /active-campaigns lists active campaigns the user hosts or has joined.
+- A campaign with persisted messages offers Continue Campaign to /session; a
+	campaign with no messages offers Start Campaign through /waiting-room.
+- Hosts can close campaigns; members can leave them.
+
+7. INVITE PAGE AND WAITING ROOM
+-------------------------------
+The /join page is a client-side six-character invite form. It uppercases input,
+checks the expected alphanumeric format, calls verifyInviteCode, displays a
+checking state, and renders verification errors inline. A valid code is handled
+by the server action redirecting to /lobby?code=CODE.
+
+The /waiting-room page:
+- Requires an authenticated user and an id query parameter.
+- Loads the campaign, host, and party characters.
+- Shows the campaign invite code and party roster.
+- Displays party size out of six and placeholder cards for open slots.
+- Shows the Start Game link only to the campaign host; it links to
+	/session?campaignId=CAMPAIGN_ID.
+
+This page includes the shared AccountControls component. It has no live polling
+or WebSocket subscription, so its server-rendered roster does not automatically
+refresh as other players join.
+
+8. GAMEPLAY API: GEMINI CHAT
+----------------------------
+The text chat endpoint is src/app/api/chat/route.ts at POST /api/chat.
+
+Request fields:
+- campaignId: required campaign identifier.
+- message: required non-empty player/action text.
+- role: optional; the exact value system marks an authoritative system action,
+	while other values are treated as a user message.
+
+The handler:
+- Requires a signed-in session.
+- Confirms the user is the campaign host or owns a character assigned to it.
+- Requires GEMINI_API_KEY.
+- Loads the campaign's characters, continuity ledger, and complete persisted
+	transcript. The complete transcript remains authoritative in SQLite; when a
+	ledger exists, the model receives the ledger plus the latest 24 turns to keep
+	latency and prompt size bounded.
+- Normalizes stored transcript records into Gemini user/model turns and
+	preserves authoritative local action-roll messages.
+- Builds a system instruction with effective stats, equipped gear, inventory,
+	and currency for every party character.
+- Uses @google/genai models.generateContentStream with GEMINI_MODEL, defaulting
+	to gemini-3.5-flash-lite. The configured model does not accept the optional
+	thinking-budget override, so the request uses the model's native defaults.
+- Parses a validated loot-json block and removes it from the visible narrative.
+- Parses the mandatory Character Status footer into structured State, STR, DEX,
+	END, TAL, and Inventory fields, then strips it from saved/displayed prose.
+- Persists the player/system action, DM narrative, item awards, and currency
+	increments in one Prisma transaction.
+- Streams narrative chunks as server-sent events, withholds the trailing loot-json
+	and Character Status sections, then emits a final [METADATA] event after the
+	transaction returns the refreshed character inventory and currency.
+- Opens the SSE response immediately, retries provider startup once, times out
+	provider startup after 60 seconds, prevents concurrent campaign requests, and
+	logs time-to-stream and total persistence duration.
+
+The assembled system prompt is passed in Gemini's systemInstruction config.
+The response also returns parsed characterStatus separately from narrative.
+
+The continuity contract treats `**thought**` as private internal thought and
+quoted text as spoken player dialogue. It requires the model to execute the
+player's actual dialogue, reveal lore through evidence and interaction rather than exposition,
+keep NPC motives and backstories implicit, and emit exactly one
+`[You remember: ...]` tag when the current action intersects a concrete earlier
+fact. These are model-response rules backed by complete transcript context; the
+application explicitly supplies the verbatim player words and verifies that they
+appear in the finalized narrative before persistence, adding the exact line as
+a fallback if Gemini omits it.
+
+The route logs provider errors on the server and returns a generic request error
+to the browser. Valid loot awards go to the authenticated player's assigned
+character when available. SessionClient consumes the stream incrementally and
+replaces the temporary narrative with the finalized stripped text from metadata.
+ActionBar combat attacks consume the same SSE stream before appending the
+persisted system action and Dungeon Master resolution.
+
+9. GAMEPLAY INITIALIZATION API
+------------------------------
+The initialization endpoint is POST /api/session/initialize.
+
+It authenticates and authorizes the user against the selected active campaign,
+then loads the party and complete message history. If the campaign has no
+messages or has no AI message, it asks Gemini for an opening that explicitly
+introduces the Dungeon Master and this platform/game. Each party character whose
+inventory is empty must receive exactly one modest personalized item in each of
+the main_hand, off_hand, body, head, hands, feet, and accessory slots when a
+setting is established. Missing concepts are derived from plot, class, and stats.
+Characters with existing inventory are not given another starter kit.
+
+The opening loot block is parsed and validated. If a character's seven-slot set
+is missing or malformed, the endpoint makes one focused retry. If a complete set
+still cannot be generated, it returns an error without saving the opening. When
+valid, the opening narrative and all named item/currency awards are persisted in
+one Prisma transaction, and the response returns the opening, parsed status, and
+the current player's refreshed inventory/currency. SessionClient applies these
+values immediately so the generated starter gear appears without a reload.
+
+For an existing campaign with an AI message, it supplies the continuity ledger
+and latest transcript turns and asks Gemini for a concise recap of the campaign,
+party, story, threats, objectives, and immediate situation. It refreshes the
+ledger without persisting the recap as a fictional campaign message.
+
+Both initialization branches use the same GEMINI_MODEL setting and default to
+gemini-3.5-flash-lite. The /session server page loads the selected campaign,
+character, equipment, currency, and transcript. SessionClient automatically
+calls this endpoint once per campaign.
+
+Both opening and recap calls pass the assembled system prompt through
+systemInstruction. A generated Character Status footer is parsed into structured
+values and removed from returned/saved story text. The first opening explicitly
+introduces the Dungeon Master and explains the platform's open-ended typed-action
+game loop before beginning the adventure.
+
+If a new campaign has no stored setting, its first opening request asks the
+party for a preferred world setting before establishing the world scene. A
+campaign with a stored setting opens directly in that setting.
+
+When a player supplies an opening plot, the full premise remains in Active
+Campaign Context and the opening instruction requires Gemini to use its specific
+conflict, stakes, locations, factions, and constraints as the causal foundation
+of the first playable scene rather than replacing it with generic narration.
+
+10. TEN-SECTION AI GAME MASTER PROMPT
+-------------------------------------
+src/lib/ai/prompts.ts exports BASE_SYSTEM_PROMPT, a ten-section instruction
+covering Core Role, Cause and Effect, Localized Damage, Five-Turn Chronology
+Summary, the STR/DEX/END/TAL 1-100 stat engine, Durability and Economy, Narrative
+Continuity and Memory Tags, Mandatory UI Footer, Auto-Start, and Failsafe rules.
+
+buildSystemPrompt(characters, currentSetting?) appends the --- PARTY ROSTER ---
+block directly after BASE_SYSTEM_PROMPT, then appends optional active campaign
+context.
+Each roster entry includes name, class, level, HP, calculated AC, equipped gear,
+inventory, and all currency denominations. STR/DEX are derived from stored 1-20
+scores by multiplying by five. END is derived from Constitution, and TAL from
+INT/WIS/CHA; the roster explicitly labels these as derived/not separately
+persisted. State is inferred from HP because no dedicated state field exists.
+Item condition/durability are read from modifiers JSON when present and labeled
+untracked otherwise; structured loot may add bounded condition/durability values
+to the item modifier JSON.
+
+The Mandatory UI Footer requires State, STR, DEX, END, TAL, and Inventory inside
+a delimited **Character Status** block. src/lib/ai/parser.ts extracts these
+fields with regular-expression capture groups, validates all four numeric stats
+are integers in range 1-100, and provides a helper to remove the footer from
+narrative prose. Chat and initialization APIs return parsed status separately;
+the session shows the latest parsed values in its character tab. This parsed
+footer state is currently client/session state, not persisted to Character
+columns.
+
+When the narrative awards items or money, the prompt requests a fenced loot-json
+block. The chat API validates supported fields and persists rewards instead of
+trusting narrative prose as game state.
+
+11. RPG RULES AND ACTION CONTROLS
+---------------------------------
+src/lib/engine/rules.ts provides ability modifiers, dice rolls,
+advantage/disadvantage, equipped ability bonuses, Armor Class, proficiency,
+weapon attack totals, and target resolution. Armor Class uses the selected body
+armor, its Dexterity cap, and shield bonus. Weapon attacks use a local d20 plus
+the equipped weapon's STR/DEX modifier, proficiency, and item attack bonus.
+Weapon durability now applies a bounded deterministic attack penalty below 75/100;
+the prompt requires the DM to describe condition, edge wear, and maintenance
+consequences without silently restoring an item's durability.
+
+src/components/ui/ActionBar.tsx rolls locally and sends the result as an
+authoritative system action to /api/chat. Gemini narrates the roll result but
+does not determine or reroll the local arithmetic.
+
+12. CURRENT ROUTE INVENTORY
+---------------------------
+/                         Authenticated front-page campaign dashboard
+/active-campaigns         Active campaign list, continue/start, close/leave
+/api/auth/[...nextauth]   Auth.js GET/POST handler
+/api/artwork/portrait     Authenticated character portrait generation
+/api/artwork/campaign/[campaignId] Authenticated persisted campaign background
+/api/artwork/item/[itemId] Authenticated persisted inventory item icon
+/api/chat                Authenticated Gemini chat POST handler
+/api/combat              Authenticated encounter start and end-turn handler
+/api/session/initialize  Authenticated opening/recap POST handler
+/characters              Authenticated character list with owned delete action
+/create-character        Character form with server-side create action
+/join                    Invite-code client form
+/lobby                   Authenticated campaign create/join page
+/waiting-room             Authenticated party staging page
+/session                  Authenticated gameplay session and character sheet
+/tutorial                 Authenticated player guide to the game systems
+
+13. CURRENT LIMITATIONS
+-----------------------
+Runtime prerequisites and limitations:
+- GEMINI_API_KEY must be supplied locally before Gemini endpoints can generate
+	responses.
+- AI artwork needs an image-generation model available to the API key. Images
+	are currently stored as base64 data URLs in SQLite for this experiment; a
+	dedicated object store is needed before scaling production use.
+- Gemini image quota is model-specific and separate from text-token quota. A
+	zero free-tier image quota is returned to the user as an actionable HTTP 429
+	with billing/model-rate-limit guidance rather than raw provider JSON.
+- Gemini text quota errors now return a concise per-minute quota message instead
+	of raw provider JSON. Session opening/recap generation is serialized per
+	campaign, cached continuity summaries avoid repeat recap calls, and chat does
+	not immediately retry provider 429 responses.
+- The waiting-room roster does not refresh live; players need to reload the page
+	after others join.
+- On first campaign initialization, characters with empty inventories receive
+	personalized starter gear through the opening loot transaction.
+- Environment changes require restarting the Next.js development server. In
+	development, initialization errors include the provider/database detail;
+	production responses remain generic.
+
+Not implemented in the current source:
+- Live synchronization between separate browsers or live waiting-room updates.
+- Character editing and administrative game-master controls.
+- Automatic AI discovery and generation of monsters during encounter start;
+  `/api/combat` accepts validated monster definitions for the encounter queue.
+- Persistent localized limb-trauma records, HP changes from narrative combat,
+	maps, spells, maintenance actions, and a full combat encounter engine.
+- Production authentication, password security, and account recovery.
+
+14. CONFIGURATION AND LOCAL RUNNING
+-----------------------------------
+Required local configuration:
+- DATABASE_URL, normally file:./dev.db for the local SQLite database.
+- GEMINI_API_KEY, supplied privately in the local .env file.
+- GEMINI_MODEL is optional and defaults in code to gemini-3.5-flash-lite.
+- GEMINI_IMAGE_MODEL is optional and defaults in code to gemini-2.5-flash-image.
+- NEXTAUTH_URL and NEXTAUTH_SECRET should be configured for the local Auth.js
+	setup; do not put production credentials in source control.
+
+The local .env uses http://localhost:3000 and a development-only stable
+NEXTAUTH_SECRET so JWT session cookies can be decrypted consistently across
+server restarts. That placeholder secret is not suitable for production.
+
+The .env.example contains placeholder settings and no real Gemini API key. Add
+the key to the ignored local .env file; never commit it.
+
+The local development command is:
+
+	cd "D:\MC Mod\minecraft-mod"
+	npm.cmd install
+	npm.cmd run dev
+
+Open http://localhost:3000. The local database migration status should be checked
+with `npx.cmd prisma migrate status` before changing the schema. After schema
+changes, stop the running Next.js process and run `npx.cmd prisma generate` if
+the Windows Prisma engine DLL is locked.
+
+15. DATABASE MIGRATION HISTORY
+------------------------------
+The prisma/migrations directory contains eleven migrations for core campaign and
+character models, unassigned characters, invite codes, Auth.js ownership,
+character timestamps, campaign genre/plot metadata, inventory/equipment/
+currency, character concept descriptions, and combat encounter state with
+campaign continuity/request locking, plus generated artwork storage. The local
+database currently reports all eleven migrations applied.
