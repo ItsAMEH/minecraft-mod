@@ -1,11 +1,12 @@
 AI Dungeon Master Platform: Capabilities and Current State
 ==========================================================
-Last audited: 2026-09-28
+Last audited: 2026-09-29
 
 CURRENT-STATE NOTE
 ------------------
-The pre-Live platform has been restored to Gemini 3.5 Flash Lite. Its character,
-campaign, inventory, and session modules are present, and the database schema,
+The pre-Live platform uses Gemini 3.5 Flash Lite as its primary text model and
+automatically falls back to Gemini 3.1 Flash Lite on quota/rate-limit errors.
+Its character, campaign, inventory, and session modules are present, and the database schema,
 generated Prisma Client, and eleven recorded migrations have been validated in
 sync. Character portraits, campaign backgrounds, inventory icons, and chat
 identity art are available. Remaining product limitations are listed in
@@ -33,6 +34,9 @@ The project uses:
 - Prisma 6 with SQLite for persistence.
 - Auth.js / NextAuth v4 with the Prisma adapter and development credentials.
 - The official @google/genai SDK for Gemini requests.
+- Dungeon Master chat, opening, and recap text requests use GEMINI_MODEL as the
+	primary model and GEMINI_FALLBACK_MODEL as the quota-triggered fallback. Chat
+	switches models only before narrative text reaches the player.
 - GEMINI_IMAGE_MODEL optionally selects the image model and defaults to
 	gemini-2.5-flash-image for portraits, campaign backgrounds, and item icons.
 - Tailwind CSS utilities for the existing page styling.
@@ -60,6 +64,15 @@ The project uses:
 	background artwork from genre, setting, and plot. Inventory items lazily get
 	persistent square icons, and Dungeon Master messages use a local illustrated
 	avatar.
+- The campaign transcript has a bounded dynamic-viewport scroll area with touch
+	scrolling on phones. Sign-out returns to the current origin and uses a mobile
+	accessible tap target, preserving LAN-hosted session behavior.
+- The phone session provides a Focus chat toggle that hides navigation, campaign
+	details, action controls, and the character panel, leaving the conversation and
+	player composer visible. Desktop layout remains unchanged.
+- The Next.js development server explicitly allows the current LAN hostname in
+	allowedDevOrigins so client-side interactions and HMR work when accessing the
+	development app from a phone.
 - Currency is excluded from Character Status/chat and displayed in the Inventory
 	tab; first-campaign initialization requires plot-contextual starting money for
 	each character with an empty inventory when a setting or player-authored plot
@@ -146,6 +159,8 @@ The current Prisma schema defines these models:
 
 SQLite is configured through DATABASE_URL. The documented local path is
 file:./dev.db, with the database file under prisma/dev.db in this workspace.
+The local SQLite database is ignored by Git and is not part of the published
+project files.
 
 Campaign ownership is represented by Campaign.hostId. Character ownership is
 represented by Character.userId. Character.campaign_id is optional so a
@@ -445,7 +460,8 @@ Runtime prerequisites and limitations:
 - Gemini text quota errors now return a concise per-minute quota message instead
 	of raw provider JSON. Session opening/recap generation is serialized per
 	campaign, cached continuity summaries avoid repeat recap calls, and chat does
-	not immediately retry provider 429 responses.
+	not immediately retry provider 429 responses on the same model; it tries the
+	configured fallback model instead.
 - The waiting-room roster does not refresh live; players need to reload the page
 	after others join.
 - On first campaign initialization, characters with empty inventories receive
@@ -469,13 +485,19 @@ Required local configuration:
 - DATABASE_URL, normally file:./dev.db for the local SQLite database.
 - GEMINI_API_KEY, supplied privately in the local .env file.
 - GEMINI_MODEL is optional and defaults in code to gemini-3.5-flash-lite.
+- GEMINI_FALLBACK_MODEL is optional and defaults in code to
+	gemini-3.1-flash-lite. It is tried only when the primary model reports a quota
+	or rate-limit error; use an API model ID available to the configured key.
 - GEMINI_IMAGE_MODEL is optional and defaults in code to gemini-2.5-flash-image.
 - NEXTAUTH_URL and NEXTAUTH_SECRET should be configured for the local Auth.js
 	setup; do not put production credentials in source control.
 
-The local .env uses http://localhost:3000 and a development-only stable
-NEXTAUTH_SECRET so JWT session cookies can be decrypted consistently across
-server restarts. That placeholder secret is not suitable for production.
+For phone testing on the current LAN, the local .env uses the PC address
+http://192.168.254.107:3000 as NEXTAUTH_URL; Auth.js must not redirect mobile
+sign-in back to the phone's own localhost. Update this URL if the PC's LAN IP
+changes. A development-only stable NEXTAUTH_SECRET keeps JWT session cookies
+consistent across server restarts; that placeholder secret is not suitable for
+production.
 
 The .env.example contains placeholder settings and no real Gemini API key. Add
 the key to the ignored local .env file; never commit it.

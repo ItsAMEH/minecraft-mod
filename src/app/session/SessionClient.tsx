@@ -185,6 +185,7 @@ export default function SessionClient({
 	const [characterStatus, setCharacterStatus] = useState<ParsedCharacterStatusFooter | null>(null);
 	const [statusPulseKey, setStatusPulseKey] = useState(0);
 	const [sheetTab, setSheetTab] = useState<"character" | "inventory">("character");
+	const [isChatFocusMode, setIsChatFocusMode] = useState(false);
 	const [combatState, setCombatState] = useState({ encounterState: campaign.encounterState, currentTurnIndex: campaign.currentTurnIndex, roundNumber: campaign.roundNumber, participants: campaign.participants });
 	const [clientInventoryState, setClientInventoryState] = useState<ClientInventoryState | null>(null);
 	const [currentCharacter, setCurrentCharacter] = useState(character);
@@ -442,21 +443,32 @@ export default function SessionClient({
 	}
 
 	return (
-		<main className="min-h-screen bg-slate-950 text-slate-100">
-			<div className="mx-auto grid min-h-screen max-w-7xl lg:grid-cols-[minmax(0,1fr)_320px]">
-				<section className="flex min-h-screen min-w-0 flex-col border-slate-800 lg:h-screen lg:max-h-screen lg:border-r">
+		<main className="min-h-dvh bg-slate-950 text-slate-100">
+			<div className="mx-auto grid min-h-dvh max-w-7xl lg:grid-cols-[minmax(0,1fr)_320px]">
+				<section className="flex h-dvh min-h-0 min-w-0 flex-col border-slate-800 lg:h-screen lg:max-h-screen lg:border-r">
 					<header className="border-b border-slate-800 bg-slate-900/80 px-5 py-5 sm:px-8">
-						<AccountControls username={username} />
-						<p className="mt-5 text-xs font-semibold uppercase tracking-[0.3em] text-amber-300">Active campaign</p>
-						<h1 className="mt-2 text-2xl font-semibold text-white">{campaign.name}</h1>
-						{campaign.current_setting ? <p className="mt-2 max-w-3xl text-sm text-slate-400">{campaign.current_setting}</p> : null}
-						<div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
-							{campaign.genre ? <span>{campaign.genre}</span> : null}
-							{campaign.plot ? <span title="Full opening plot is preserved for the Dungeon Master">{summarizePlotForDisplay(campaign.plot)}</span> : null}
+						<div className={isChatFocusMode ? "hidden sm:block" : ""}>
+							<AccountControls username={username} />
+						</div>
+						<div className="flex items-center justify-between gap-3">
+							<div className={isChatFocusMode ? "hidden sm:block" : ""}>
+								<p className="mt-5 text-xs font-semibold uppercase tracking-[0.3em] text-amber-300">Active campaign</p>
+								<h1 className="mt-2 text-2xl font-semibold text-white">{campaign.name}</h1>
+							</div>
+							<button type="button" aria-pressed={isChatFocusMode} onClick={() => setIsChatFocusMode((current) => !current)} className="ml-auto min-h-11 rounded-lg border border-amber-300/60 px-4 text-xs font-bold uppercase tracking-widest text-amber-200 sm:hidden">
+								{isChatFocusMode ? "Exit focus" : "Focus chat"}
+							</button>
+						</div>
+						<div className={isChatFocusMode ? "hidden sm:block" : ""}>
+							{campaign.current_setting ? <p className="mt-2 max-w-3xl text-sm text-slate-400">{campaign.current_setting}</p> : null}
+							<div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
+								{campaign.genre ? <span>{campaign.genre}</span> : null}
+								{campaign.plot ? <span title="Full opening plot is preserved for the Dungeon Master">{summarizePlotForDisplay(campaign.plot)}</span> : null}
+							</div>
 						</div>
 					</header>
 
-					<div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-6 sm:px-8">
+					<div className="session-transcript min-h-0 flex-1 overflow-y-auto overscroll-y-auto touch-pan-y px-4 py-6 sm:px-8">
 						<div className="mx-auto flex max-w-3xl flex-col gap-4">
 							{recap ? (
 								<aside className="rounded-xl border border-amber-300/20 bg-amber-300/5 px-4 py-3 text-sm leading-6 text-amber-100">
@@ -484,10 +496,10 @@ export default function SessionClient({
 												const isUser = entry.role === "user" || entry.role === "system";
 								const content = stripCharacterStatusFooter(entry.content);
 								return (
-													<div key={entry.id} className={`flex items-end gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
-														{!isUser ? <Image src="/dungeon-master.svg" alt="Dungeon Master" width={34} height={34} className="size-[34px] shrink-0 rounded-full border border-amber-200/30" /> : null}
-										<article className={`max-w-[85%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${isUser ? "text-sm leading-6 rounded-br-sm bg-amber-300 text-slate-950" : "dm-narrative rounded-bl-sm border border-slate-700 bg-slate-900 text-slate-200"}`}>
-															{entry.role !== "user" ? <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.2em] text-amber-300">{entry.role === "system" ? "System Action" : "Dungeon Master"}</p> : null}
+											<div key={entry.id} className={`flex items-end gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
+													{!isUser ? <Image src="/dungeon-master.svg" alt="Dungeon Master" width={34} height={34} className="size-[34px] shrink-0 rounded-full border border-amber-200/30" /> : null}
+													<article className={`max-w-[85%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${isUser ? "text-sm leading-6 rounded-br-sm bg-amber-300 text-slate-950" : "dm-narrative rounded-bl-sm border border-slate-700 bg-slate-900 text-slate-200"}`}>
+														{entry.role !== "user" ? <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.2em] text-amber-300">{entry.role === "system" ? "System Action" : "Dungeon Master"}</p> : null}
 															{isUser ? <p className="whitespace-pre-wrap">{content}</p> : <ReactMarkdown>{content}</ReactMarkdown>}
 										</article>
 														{isUser ? (currentCharacter.portraitDataUrl ? <Image src={currentCharacter.portraitDataUrl} alt={`${currentCharacter.name} portrait`} width={34} height={34} unoptimized className="size-[34px] shrink-0 rounded-full border border-amber-200/30 object-cover" /> : <span aria-label={`${currentCharacter.name} avatar`} className="flex size-[34px] shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-slate-800 text-xs font-bold text-amber-200">{currentCharacter.name.slice(0, 1).toLocaleUpperCase()}</span>) : null}
@@ -500,6 +512,7 @@ export default function SessionClient({
 						</div>
 					</div>
 
+					<div className={isChatFocusMode ? "hidden sm:block" : ""}>
 					<ActionBar
 						campaignId={campaign.campaignId}
 						characterName={character.name}
@@ -518,6 +531,7 @@ export default function SessionClient({
 						onError={setError}
 						onBusyChange={setIsSending}
 					/>
+					</div>
 
 					<div className="border-t border-slate-800 bg-slate-900/80 p-4 sm:p-6">
 						<form onSubmit={handleSubmit} className="mx-auto flex max-w-3xl gap-3">
@@ -539,7 +553,7 @@ export default function SessionClient({
 					</div>
 				</section>
 
-				<aside className="border-t border-slate-800 bg-slate-900/40 p-6 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:border-t-0">
+				<aside className={`border-t border-slate-800 bg-slate-900/40 p-6 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:border-t-0 ${isChatFocusMode ? "hidden sm:block" : ""}`}>
 					<div className="flex border-b border-slate-800" role="tablist" aria-label="Character details">
 						<button type="button" role="tab" aria-selected={sheetTab === "character"} onClick={() => setSheetTab("character")} className={`border-b-2 px-3 py-3 text-xs font-bold uppercase tracking-widest ${sheetTab === "character" ? "border-amber-300 text-amber-200" : "border-transparent text-slate-500"}`}>Character</button>
 						<button type="button" role="tab" aria-selected={sheetTab === "inventory"} onClick={() => setSheetTab("inventory")} className={`border-b-2 px-3 py-3 text-xs font-bold uppercase tracking-widest ${sheetTab === "inventory" ? "border-amber-300 text-amber-200" : "border-transparent text-slate-500"}`}>Inventory</button>

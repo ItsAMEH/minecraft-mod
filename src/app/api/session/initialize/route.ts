@@ -11,6 +11,7 @@ import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
 import { extractCharacterStatOverrides } from "@/lib/ai/characterOverrides";
 import { classifyGeminiError } from "@/lib/ai/providerErrors";
+import { generateGeminiContentWithFallback } from "@/lib/ai/gemini";
 import { prisma } from "@/lib/prisma";
 
 type InitializeRequest = { campaignId?: unknown };
@@ -141,8 +142,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 					? `Introduce yourself as the Dungeon Master and introduce the game, then open the campaign in ${campaign.current_setting}. Establish its first immediate conflict or decision, use the exact character concepts and roster stats, and invite the players to act.`
 				: "Introduce yourself as the Dungeon Master and introduce this persistent open-ended role-playing game. Welcome the party, then ask them to choose their preferred world setting before establishing the world or immediate scene. Acknowledge that character concepts and starting stats are already supplied by the platform.";
 			const openingRequestWithLoot = `${openingRequest}${charactersNeedingStarterGear.length > 0 ? " Award and encode the required individualized starter gear in the loot-json block." : ""}`;
-			const response = await gemini.models.generateContent({
-				model: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
+			const response = await generateGeminiContentWithFallback(gemini, {
 				contents: [{
 					role: "user",
 					parts: [{ text: openingRequestWithLoot }],
@@ -172,8 +172,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 			);
 
 			if (missingStarterCharacters.length > 0) {
-				const retry = await gemini.models.generateContent({
-					model: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
+				const retry = await generateGeminiContentWithFallback(gemini, {
 					contents: [{
 						role: "user",
 						parts: [{
@@ -233,8 +232,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 			});
 		}
 
-		const response = await gemini.models.generateContent({
-			model: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
+		const response = await generateGeminiContentWithFallback(gemini, {
 			contents: [{
 				role: "user",
 				parts: [{ text: `Campaign: ${campaign.name}\nSetting: ${campaign.current_setting ?? "Unspecified"}\nParty: ${campaign.characters.map((character) => `${character.name} (${character.class})`).join(", ")}\n\nContinuity ledger:\n${campaign.memorySummary ?? "None yet"}\n\nRecent transcript:\n${campaign.messages.slice(-24).map((entry) => `${entry.role}: ${entry.content}`).join("\n")}` }],

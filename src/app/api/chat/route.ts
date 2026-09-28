@@ -1,6 +1,6 @@
 /** Authenticated, campaign-scoped Gemini text chat endpoint. */
 import { getServerSession } from "next-auth";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, type GenerateContentResponse } from "@google/genai";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
@@ -10,6 +10,7 @@ import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionM
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
 import { classifyGeminiError, isGeminiRateLimitError } from "@/lib/ai/providerErrors";
+import { generateGeminiContentStreamWithFallback } from "@/lib/ai/gemini";
 import type { EncounterState } from "@/lib/engine/rules";
 import { prisma } from "@/lib/prisma";
 
@@ -219,19 +220,23 @@ export async function POST(request: Request): Promise<NextResponse> {
 				// Open the SSE response before awaiting Gemini so a provider delay never looks like a frozen browser.
 				writeSseEvent(controller, encoder, "status", { message: "The Dungeon Master is preparing a response..." });
 				const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-				let responseStream: Awaited<ReturnType<GoogleGenAI["models"]["generateContentStream"]>>;
+				let responseIterator: AsyncGenerator<GenerateContentResponse, void, unknown> | undefined;
+				let firstChunk: IteratorResult<GenerateContentResponse, void> | undefined;
 				let lastProviderError: unknown;
 				for (let attempt = 1; attempt <= 2; attempt += 1) {
+					const candidateIterator = generateGeminiContentStreamWithFallback(gemini, {
+						contents,
+						config: { systemInstruction },
+					});
+					let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 					try {
-						const providerStream = gemini.models.generateContentStream({
-							model: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
-							contents,
-							config: { systemInstruction },
-						});
-						responseStream = await Promise.race([
-							providerStream,
-							new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Gemini did not start responding within 60 seconds.")), providerTimeoutMs)),
+						firstChunk = await Promise.race([
+							candidateIterator.next(),
+							new Promise<never>((_, reject) => {
+								timeoutHandle = setTimeout(() => reject(new Error("Gemini did not start responding within 60 seconds.")), providerTimeoutMs);
+							}),
 						]);
+						responseIterator = candidateIterator;
 						lastProviderError = undefined;
 						break;
 					} catch (error) {
@@ -242,24 +247,30 @@ export async function POST(request: Request): Promise<NextResponse> {
 						if (attempt < 2) {
 							await new Promise((resolve) => setTimeout(resolve, 400));
 						}
+					} finally {
+						if (timeoutHandle) {
+							clearTimeout(timeoutHandle);
+						}
 					}
 				}
-				if (!responseStream!) {
+				if (!responseIterator || !firstChunk) {
 					throw lastProviderError instanceof Error ? lastProviderError : new Error("Gemini did not start responding.");
 				}
 				console.info("Gemini stream started", { campaignId: campaign.id, requestId, timeToStreamMs: Date.now() - requestStartedAt });
-				for await (const chunk of responseStream) {
+				let nextChunk = firstChunk;
+				while (!nextChunk.done) {
+					const chunk = nextChunk.value;
 					const chunkText = chunk.text ?? "";
-					if (!chunkText) {
-						continue;
+					if (chunkText) {
+						generatedText += chunkText;
+						const safeLength = getStreamableLength(generatedText, false);
+						if (safeLength > emittedLength) {
+							// Chunk text is encoded as JSON inside SSE so newlines and partial UTF-8 tokens remain transport-safe.
+							writeSseEvent(controller, encoder, "chunk", { text: generatedText.slice(emittedLength, safeLength) });
+							emittedLength = safeLength;
+						}
 					}
-					generatedText += chunkText;
-					const safeLength = getStreamableLength(generatedText, false);
-					if (safeLength > emittedLength) {
-						// Chunk text is encoded as JSON inside SSE so newlines and partial UTF-8 tokens remain transport-safe.
-						writeSseEvent(controller, encoder, "chunk", { text: generatedText.slice(emittedLength, safeLength) });
-						emittedLength = safeLength;
-					}
+					nextChunk = await responseIterator.next();
 				}
 
 				const memoryResult = parseCampaignMemory(generatedText);

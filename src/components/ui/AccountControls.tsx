@@ -34,8 +34,8 @@ export default function AccountControls({ username }: AccountControlsProps) {
 				</p>
 				<button
 					type="button"
-					onClick={() => signOut({ callbackUrl: "/" })}
-					className="shrink-0 text-xs font-bold uppercase tracking-widest text-slate-400 transition hover:text-amber-300"
+					onClick={() => void signOut({ callbackUrl: window.location.origin })}
+					className="min-h-11 shrink-0 rounded-md border border-slate-700 px-3 text-xs font-bold uppercase tracking-widest text-slate-300 transition hover:border-amber-300/60 hover:text-amber-200"
 				>
 					Sign out
 				</button>

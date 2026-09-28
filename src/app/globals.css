@@ -46,6 +46,11 @@ h3 {
 	font-style: italic;
 }
 
+.session-transcript {
+	-webkit-overflow-scrolling: touch;
+	touch-action: pan-y;
+}
+
 @keyframes status-update {
 	0%,
 	100% {
