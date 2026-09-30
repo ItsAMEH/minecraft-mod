@@ -19,6 +19,7 @@ model User {
 	sessions         Session[]
 	hostedCampaigns  Campaign[]       @relation("CampaignHost")
 	characters       Character[]
+	narrativeSessions NarrativeSession[]
 }
 
 model Campaign {
@@ -129,6 +130,7 @@ model Message {
 	id          String   @id @default(cuid())
 	role        String
 	content     String
+	speakerName String?
 	timestamp   DateTime @default(now())
 	campaign_id String
 	campaign    Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
@@ -166,4 +168,79 @@ model VerificationToken {
 	expires    DateTime
 
 	@@unique([identifier, token])
+}
+
+model NarrativeSession {
+	id               String             @id @default(cuid())
+	ownerId          String
+	notoriety        Int                @default(0)
+	level            Int                @default(1)
+	ledgerVersion    Int                @default(0)
+	worldStateJson   String             @default("{}")
+	createdAt        DateTime           @default(now())
+	updatedAt        DateTime           @updatedAt
+	facts            PinnedFactRow[]
+	entries          LedgerEntryRow[]
+	turns            TurnRow[]
+	eventCooldowns   EventCooldownRow[]
+	owner            User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+	@@index([ownerId])
+}
+
+model PinnedFactRow {
+	id             String           @id @default(cuid())
+	sessionId     String
+	factId        String
+	what          String
+	who           Json
+	whenLabel     String
+	whereLabel    String
+	why           String
+	priorityWeight Int
+	permanent     Boolean          @default(false)
+	createdTick   Int
+	supersedesId  String?
+	embedding     Json?
+	session       NarrativeSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+	@@unique([sessionId, factId])
+	@@index([sessionId, createdTick])
+}
+
+model LedgerEntryRow {
+	id               String           @id @default(cuid())
+	sessionId       String
+	timestampTick   Int
+	summary         String
+	involvedEntities Json
+	sourceFactIds   Json             @default("[]")
+	confidence      Float
+	session         NarrativeSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+	@@index([sessionId, timestampTick])
+}
+
+model TurnRow {
+	id            String           @id @default(cuid())
+	sessionId    String
+	role         String
+	content      String
+	tick         Int
+	tokenEstimate Int
+	resultJson   String?
+	createdAt    DateTime         @default(now())
+	session      NarrativeSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+	@@index([sessionId, tick, createdAt])
+}
+
+model EventCooldownRow {
+	id             String           @id @default(cuid())
+	sessionId     String
+	eventId       String
+	readyAtSeconds Float
+	session       NarrativeSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+	@@unique([sessionId, eventId])
 }

@@ -9,6 +9,7 @@ import { parseCampaignMemory } from "@/lib/ai/memory";
 import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionMetadata } from "@/lib/ai/parser";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
+import { parseTranscriptSegments } from "@/lib/ai/transcript";
 import { extractCharacterStatOverrides } from "@/lib/ai/characterOverrides";
 import { classifyGeminiError } from "@/lib/ai/providerErrors";
 import { generateGeminiContentWithFallback } from "@/lib/ai/gemini";
@@ -17,10 +18,10 @@ import { prisma } from "@/lib/prisma";
 type InitializeRequest = { campaignId?: unknown };
 
 /**
- * Generates a single opening message for a new campaign or recap for a returning player.
+ * Generates an opening transcript for a new campaign or recap for a returning player.
  * @param request JSON containing the campaign ID.
- * @returns Opening text or a short campaign recap.
- * @sideEffects May call Gemini and persists a generated opening message.
+ * @returns Opening text and speaker-attributed messages, or a short campaign recap.
+ * @sideEffects May call Gemini and persists the opening transcript and generated loot.
  */
 export async function POST(request: Request): Promise<NextResponse> {
 	const session = await getServerSession(authOptions);
@@ -62,7 +63,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 					currency: true,
 				},
 			},
-			messages: { orderBy: { timestamp: "asc" } },
 		},
 	});
 
@@ -100,10 +100,22 @@ export async function POST(request: Request): Promise<NextResponse> {
 				charisma: recipient.charisma,
 			}
 			: null;
-		const hasOpening = campaign.messages.some((entry) => entry.role === "ai");
+		const existingOpening = await prisma.message.findFirst({
+			where: { campaign_id: campaign.id, role: { in: ["ai", "npc"] } },
+			select: { id: true },
+		});
+		const hasOpening = existingOpening !== null;
 		if (hasOpening && campaign.memorySummary?.trim()) {
 			return NextResponse.json({ mode: "recap", summary: campaign.memorySummary, characterStatus: null, characterStats });
 		}
+		const recentMessages = hasOpening
+			? await prisma.message.findMany({
+				where: { campaign_id: campaign.id },
+				orderBy: { timestamp: "desc" },
+				take: 24,
+				select: { role: true, content: true },
+			})
+			: [];
 
 		const lockId = randomUUID();
 		const staleRequestAt = new Date(Date.now() - 120_000);
@@ -125,7 +137,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 			].filter((entry): entry is string => Boolean(entry)).join("\n"),
 			campaign.memorySummary,
 		);
-		if (campaign.messages.length === 0 || !hasOpening) {
+		if (!hasOpening) {
 			const charactersNeedingStarterGear = campaign.current_setting || plot
 				? campaign.characters.filter((character) => character.inventoryItems.length === 0)
 				: [];
@@ -203,8 +215,28 @@ export async function POST(request: Request): Promise<NextResponse> {
 			});
 			const characterStatus = parseCharacterStatusFooter(openingLoot.narrative);
 			const text = stripConditionMetadata(stripCharacterStatusFooter(openingLoot.narrative));
+			const transcriptSegments = parseTranscriptSegments(
+				text,
+				false,
+				campaign.characters.map((character) => character.name),
+			);
+			if (transcriptSegments.length === 0) {
+				return NextResponse.json({ error: "The Dungeon Master returned no readable opening segments." }, { status: 502 });
+			}
 			const updatedCharacter = await prisma.$transaction(async (transaction) => {
-				await transaction.message.create({ data: { role: "ai", content: text, campaign_id: campaign.id } });
+				const openingTimestamp = new Date();
+				const transcriptMessages = [];
+				for (const [index, segment] of transcriptSegments.entries()) {
+					transcriptMessages.push(await transaction.message.create({
+						data: {
+							role: segment.role,
+							content: segment.content,
+							speakerName: segment.speakerName,
+							timestamp: new Date(openingTimestamp.getTime() + index),
+							campaign_id: campaign.id,
+						},
+					}));
+				}
 				if (memoryResult.summary) {
 					await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: memoryResult.summary, memoryUpdatedAt: new Date() } });
 				}
@@ -214,28 +246,30 @@ export async function POST(request: Request): Promise<NextResponse> {
 					campaign.characters.map(({ id, name }) => ({ id, name })),
 					normalizedAwards,
 				);
-				return recipient
+				const character = recipient
 					? transaction.character.findUnique({
 							where: { id: recipient.id },
 							include: { inventoryItems: { include: { item: true }, orderBy: { item: { name: "asc" } } }, currency: true },
 						})
 					: null;
+				return { character: await character, transcriptMessages };
 			});
 
 			return NextResponse.json({
 				mode: "opening",
 				text,
+				messages: updatedCharacter.transcriptMessages,
 				characterStatus,
 				characterStats,
-				inventoryItems: updatedCharacter?.inventoryItems ?? [],
-				currency: updatedCharacter?.currency ?? null,
+				inventoryItems: updatedCharacter.character?.inventoryItems ?? [],
+				currency: updatedCharacter.character?.currency ?? null,
 			});
 		}
 
 		const response = await generateGeminiContentWithFallback(gemini, {
 			contents: [{
 				role: "user",
-				parts: [{ text: `Campaign: ${campaign.name}\nSetting: ${campaign.current_setting ?? "Unspecified"}\nParty: ${campaign.characters.map((character) => `${character.name} (${character.class})`).join(", ")}\n\nContinuity ledger:\n${campaign.memorySummary ?? "None yet"}\n\nRecent transcript:\n${campaign.messages.slice(-24).map((entry) => `${entry.role}: ${entry.content}`).join("\n")}` }],
+				parts: [{ text: `Campaign: ${campaign.name}\nSetting: ${campaign.current_setting ?? "Unspecified"}\nParty: ${campaign.characters.map((character) => `${character.name} (${character.class})`).join(", ")}\n\nContinuity ledger:\n${campaign.memorySummary ?? "None yet"}\n\nRecent transcript:\n${recentMessages.reverse().map((entry) => `${entry.role}: ${entry.content}`).join("\n")}` }],
 			}],
 			config: {
 				// Keep the same complete campaign system prompt for recap calls, then specialize the current task.

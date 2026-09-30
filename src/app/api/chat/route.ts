@@ -6,9 +6,10 @@ import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
 import { parseLootResponse } from "@/lib/ai/loot";
 import { parseCampaignMemory } from "@/lib/ai/memory";
-import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionMetadata } from "@/lib/ai/parser";
+import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionMetadata, stripInventoryLines } from "@/lib/ai/parser";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
+import { isValidNpcSpeakerName, parseTranscriptSegments } from "@/lib/ai/transcript";
 import { classifyGeminiError, isGeminiRateLimitError } from "@/lib/ai/providerErrors";
 import { generateGeminiContentStreamWithFallback } from "@/lib/ai/gemini";
 import type { EncounterState } from "@/lib/engine/rules";
@@ -25,48 +26,7 @@ type GeminiTextTurn = {
 	parts: Array<{ text: string }>;
 };
 
-const streamMarkers = ["```loot-json", "```campaign-memory", "**Character Status**", "---\n**Character Status**", "---\r\n**Character Status**"];
 const providerTimeoutMs = 60_000;
-
-/** Extracts quoted spoken dialogue from a player's open-ended action. */
-function extractPlayerDialogue(message: string): string[] {
-	return [...message.matchAll(/"([^"\r\n]+)"/g)].map((match) => match[1].trim()).filter(Boolean);
-}
-
-/** Extracts internal thought markers without treating them as spoken dialogue. */
-function extractPlayerThoughts(message: string): string[] {
-	return [...message.matchAll(/\*{1,2}([^*\r\n]+)\*{1,2}/g)].map((match) => match[1].trim()).filter(Boolean);
-}
-
-/**
- * Returns the narrative prefix that is safe to send before the final structured
- * loot block or Character Status footer can be identified.
- * @param text Complete Gemini text received so far.
- * @param final Whether Gemini has finished and the complete text is available.
- * @returns Safe character count for the streamed narrative prefix.
- */
-function getStreamableLength(text: string, final: boolean): number {
-	if (final) {
-		return text.length;
-	}
-
-	const markerIndex = streamMarkers
-		.map((marker) => text.indexOf(marker))
-		.filter((index) => index >= 0)
-		.sort((left, right) => left - right)[0];
-	if (markerIndex !== undefined) {
-		return markerIndex;
-	}
-
-	// Hold only a possible split marker suffix; this lets normal narrative tokens through immediately.
-	for (let length = Math.min(Math.max(...streamMarkers.map((marker) => marker.length)) - 1, text.length); length > 0; length -= 1) {
-		const suffix = text.slice(-length);
-		if (streamMarkers.some((marker) => marker.startsWith(suffix))) {
-			return text.length - length;
-		}
-	}
-	return text.length;
-}
 
 /** Writes one server-sent event using JSON data for chunk-safe client parsing. */
 function writeSseEvent(controller: ReadableStreamDefaultController<Uint8Array>, encoder: TextEncoder, event: string, data: unknown): void {
@@ -79,12 +39,18 @@ function writeSseEvent(controller: ReadableStreamDefaultController<Uint8Array>, 
  * @returns Validated role turns with adjacent same-role entries combined.
  */
 function buildGeminiHistory(
-	messages: Array<{ role: string; content: string }>,
+	messages: Array<{ role: string; content: string; speakerName?: string | null }>,
 ): GeminiTextTurn[] {
 	const turns: GeminiTextTurn[] = [];
 	for (const entry of messages) {
-		const role = entry.role === "ai" ? "model" : "user";
-		const text = entry.role === "system" ? `[Authoritative System Action]\n${entry.content}` : entry.content;
+		const role = entry.role === "ai" || entry.role === "npc" ? "model" : "user";
+		const text = entry.role === "system"
+			? `[Authoritative System Action]\n${entry.content}`
+			: entry.role === "npc"
+				? `[NPC Dialogue: ${entry.speakerName ?? "NPC"}]\n${entry.content}`
+				: entry.role === "user" && entry.speakerName
+					? `[Player Character: ${entry.speakerName}]\n${entry.content}`
+				: entry.content;
 		const previous = turns.at(-1);
 		if (previous?.role === role) {
 			previous.parts[0].text += `\n\n${text}`;
@@ -105,8 +71,8 @@ function buildGeminiHistory(
 /**
  * Generates and stores one Dungeon Master response to a player or system action.
  * @param request JSON containing campaignId, message, and optional role.
- * @returns The generated response or an HTTP error.
- * @sideEffects Calls Gemini and persists both sides of the conversation.
+ * @returns A streamed response and persisted narrator/NPC transcript segments, or an HTTP error.
+ * @sideEffects Calls Gemini and persists the player turn, named transcript segments, loot, and memory.
  */
 export async function POST(request: Request): Promise<NextResponse> {
 	const session = await getServerSession(authOptions);
@@ -151,8 +117,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 					currency: true,
 				},
 			},
-			// The complete transcript is required for long-range continuity and memory-tag recall.
-			messages: { orderBy: { timestamp: "asc" } },
 			encounterParticipants: { where: { isActive: true }, orderBy: { turnOrder: "asc" } },
 		},
 	});
@@ -163,6 +127,9 @@ export async function POST(request: Request): Promise<NextResponse> {
 
 	const messageRole = body.role === "system" ? "system" : "user";
 	const playerMessage = body.message.trim();
+	const playerCharacterName = campaign.characters.find((character) => character.userId === session.user.id)?.name
+		?? session.user.name
+		?? "Player";
 	const encounterState = campaign.encounterState as EncounterState;
 	if (encounterState === "IN_COMBAT") {
 		const activeParticipant = campaign.encounterParticipants[campaign.currentTurnIndex];
@@ -174,6 +141,22 @@ export async function POST(request: Request): Promise<NextResponse> {
 		}
 	}
 
+	// A memory ledger replaces old transcript turns; campaigns without one keep the full legacy context.
+	const [queriedMessages, knownNpcSpeakers] = await Promise.all([
+		prisma.message.findMany({
+			where: { campaign_id: campaign.id },
+			orderBy: { timestamp: campaign.memorySummary ? "desc" : "asc" },
+			...(campaign.memorySummary ? { take: 24 } : {}),
+			select: { role: true, content: true, speakerName: true },
+		}),
+		prisma.message.findMany({
+			where: { campaign_id: campaign.id, role: "npc", speakerName: { not: null } },
+			distinct: ["speakerName"],
+			select: { speakerName: true },
+		}),
+	]);
+	const contextMessages = campaign.memorySummary ? queriedMessages.reverse() : queriedMessages;
+
 	const requestId = randomUUID();
 	const staleRequestAt = new Date(Date.now() - providerTimeoutMs * 2);
 	const lock = await prisma.campaign.updateMany({
@@ -184,8 +167,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "Another Dungeon Master response is already being generated for this campaign." }, { status: 409 });
 	}
 
-	// The database transcript remains complete; once a ledger exists, only recent turns plus that ledger enter Gemini.
-	const contextMessages = campaign.memorySummary ? campaign.messages.slice(-24) : campaign.messages;
 	const historicalTurns = buildGeminiHistory(contextMessages);
 	const systemPrompt = buildSystemPrompt(
 		campaign.characters,
@@ -196,17 +177,18 @@ export async function POST(request: Request): Promise<NextResponse> {
 		].filter((entry): entry is string => Boolean(entry)).join("\n"),
 		campaign.memorySummary,
 	);
-	const dialogueRequirement = messageRole === "user"
-		? `\n\nNON-NEGOTIABLE PLAYER EXPRESSION REQUIREMENT:\nText wrapped in **double asterisks** is the player's private internal thought; never present it as spoken dialogue. Text wrapped in quotation marks is the player's spoken dialogue and must appear verbatim in your narrative execution. Resolve both the thought and the exact spoken words without changing the player's action.\nPLAYER INTERNAL THOUGHTS:\n${extractPlayerThoughts(playerMessage).join("\n") || "None explicitly marked."}\nVERBATIM SPOKEN DIALOGUE:\n${extractPlayerDialogue(playerMessage).join("\n") || "None explicitly quoted."}`
-		: "";
 	const systemInstruction = messageRole === "system"
 		? `${systemPrompt}\n\nAUTHORITATIVE SYSTEM ACTION TO RESOLVE:\n${playerMessage}`
-		: `${systemPrompt}${dialogueRequirement}`;
+		: systemPrompt;
 	const contents: GeminiTextTurn[] = [
 		...historicalTurns,
 		{
 			role: "user",
-			parts: [{ text: messageRole === "system" ? "Resolve the authoritative system action provided in the system instruction." : playerMessage }],
+			parts: [{
+				text: messageRole === "system"
+					? "Resolve the authoritative system action provided in the system instruction."
+					: `[Player Character: ${playerCharacterName}]\nPlayer action:\n${playerMessage}`,
+			}],
 		},
 	];
 
@@ -214,7 +196,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			let generatedText = "";
-			let emittedLength = 0;
 			const requestStartedAt = Date.now();
 			try {
 				// Open the SSE response before awaiting Gemini so a provider delay never looks like a frozen browser.
@@ -263,12 +244,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 					const chunkText = chunk.text ?? "";
 					if (chunkText) {
 						generatedText += chunkText;
-						const safeLength = getStreamableLength(generatedText, false);
-						if (safeLength > emittedLength) {
-							// Chunk text is encoded as JSON inside SSE so newlines and partial UTF-8 tokens remain transport-safe.
-							writeSseEvent(controller, encoder, "chunk", { text: generatedText.slice(emittedLength, safeLength) });
-							emittedLength = safeLength;
-						}
 					}
 					nextChunk = await responseIterator.next();
 				}
@@ -276,29 +251,54 @@ export async function POST(request: Request): Promise<NextResponse> {
 				const memoryResult = parseCampaignMemory(generatedText);
 				const { narrative: withoutLootBlock, awards } = parseLootResponse(memoryResult.narrative);
 				const characterStatus = parseCharacterStatusFooter(withoutLootBlock);
-				let text = stripConditionMetadata(stripCharacterStatusFooter(withoutLootBlock))
+				const text = stripInventoryLines(stripConditionMetadata(stripCharacterStatusFooter(withoutLootBlock)))
 					.replace(/\n{3,}/g, "\n\n")
 					.trim();
 				if (!text) {
 					throw new Error("The Dungeon Master returned an empty response.");
 				}
-				const spokenDialogue = extractPlayerDialogue(playerMessage);
-				if (messageRole === "user" && spokenDialogue.some((dialogue) => !text.includes(dialogue))) {
-					// Enforce only quoted speech verbatim; private thoughts must never be converted into spoken dialogue.
-					const missingDialogue = spokenDialogue.filter((dialogue) => !text.includes(dialogue));
-					text = `You say, "${missingDialogue.join('" and "')}"\n\n${text}`;
+				// Buffer until cleanup is complete so malformed inventory text is never briefly shown in chat.
+				writeSseEvent(controller, encoder, "chunk", { text });
+				const knownNpcNames = knownNpcSpeakers.flatMap((entry) =>
+					entry.speakerName && isValidNpcSpeakerName(entry.speakerName)
+						? [entry.speakerName]
+						: [],
+				);
+				const transcriptSegments = parseTranscriptSegments(
+					text,
+					false,
+					campaign.characters.map((character) => character.name),
+					knownNpcNames,
+				);
+				if (transcriptSegments.length === 0) {
+					throw new Error("The Dungeon Master returned no readable transcript segments.");
 				}
 				const recipient = campaign.characters.find((character) => character.userId === session.user.id);
 
 				// Persist the complete response only after streaming ends, keeping narrative, loot, and currency atomic.
 				const updatedCharacter = await prisma.$transaction(async (transaction) => {
+					const responseTimestamp = new Date();
 					await transaction.message.create({
-						data: { role: messageRole, content: playerMessage, campaign_id: campaign.id },
+						data: {
+							role: messageRole,
+							content: playerMessage,
+							speakerName: messageRole === "user" ? playerCharacterName : null,
+							timestamp: responseTimestamp,
+							campaign_id: campaign.id,
+						},
 					});
-					await transaction.message.create({
-						data: { role: "ai", content: text, campaign_id: campaign.id },
-					});
-
+					const transcriptMessages = [];
+					for (const [index, segment] of transcriptSegments.entries()) {
+						transcriptMessages.push(await transaction.message.create({
+							data: {
+								role: segment.role,
+								content: segment.content,
+								speakerName: segment.speakerName,
+								timestamp: new Date(responseTimestamp.getTime() + index + 1),
+								campaign_id: campaign.id,
+							},
+						}));
+					}
 					if (awards.length > 0) {
 						await persistLootAwards(
 							transaction,
@@ -311,8 +311,8 @@ export async function POST(request: Request): Promise<NextResponse> {
 						await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: memoryResult.summary, memoryUpdatedAt: new Date() } });
 					}
 
-					return recipient
-						? transaction.character.findUnique({
+					const character = recipient
+						? await transaction.character.findUnique({
 								where: { id: recipient.id },
 								include: {
 									inventoryItems: {
@@ -323,17 +323,15 @@ export async function POST(request: Request): Promise<NextResponse> {
 								},
 							})
 						: null;
+					return { character, transcriptMessages };
 				});
 
-				if (text.length > emittedLength) {
-					writeSseEvent(controller, encoder, "chunk", { text: text.slice(emittedLength) });
-				}
 				writeSseEvent(controller, encoder, "metadata", {
 					marker: "[METADATA]",
-					text,
+					messages: updatedCharacter.transcriptMessages,
 					characterStatus,
-					inventoryItems: updatedCharacter?.inventoryItems ?? [],
-					currency: updatedCharacter?.currency ?? null,
+					inventoryItems: updatedCharacter.character?.inventoryItems ?? [],
+					currency: updatedCharacter.character?.currency ?? null,
 					requestId,
 				});
 				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });

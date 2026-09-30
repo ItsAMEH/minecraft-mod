@@ -55,6 +55,17 @@ why non-obvious logic exists; they do not narrate simple assignments.
 - `src/lib/auth.ts`: Auth.js credentials provider, Prisma adapter, and session callbacks.
 - `src/lib/engine/rules.ts`: deterministic dice and RPG math helpers.
 - `src/lib/ai/prompts.ts`: multiplayer AI Game Master system prompt and party roster formatting.
+- `src/lib/narrative/domain/`: narrative input, fact, ledger, stat, and Zod response/request contracts.
+- `src/lib/narrative/retrieval/`: GPT token counting, BM25, vector search, reciprocal-rank fusion, query construction, and reranking.
+- `src/lib/narrative/ledger/`: bounded continuity storage and token-aware prompt context packing.
+- `src/lib/narrative/tension/`: Poisson event hazard, EWMA hysteresis, cooldown, and eligibility tracking.
+- `src/lib/narrative/events/`: predicate-checked dynamic-event registry.
+- `src/lib/narrative/director/`: model response routing, stat rules, versioned transaction, and RAG-backed turn orchestration.
+- `src/lib/narrative/llm/`: provider-independent completion interface and server-only Gemini implementation.
+- `src/lib/narrative/persistence/`: narrative repository contract and server-only Prisma/SQLite adapter.
+- `src/lib/narrative/server/container.ts`: lazy per-session dependency composition for route handlers.
+- `src/app/api/narrative/turn/route.ts`: validated HTTP endpoint for narrative player turns.
+- `src/__tests__/narrative/`: mirrored Vitest specs for narrative contracts and behavior.
 - `src/components/ui/AccountControls.tsx`: signed-in account display and sign-out control.
 - `src/components/ui/ActionBar.tsx`: local d20 roll control that sends system actions to the AI.
 - `src/types/next-auth.d.ts`: TypeScript augmentation for `session.user.id`.

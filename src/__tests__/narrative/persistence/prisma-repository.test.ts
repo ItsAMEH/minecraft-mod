@@ -1,0 +1,100 @@
+// src/__tests__/narrative/persistence/prisma-repository.test.ts
+import { describe, expect, it } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import { PrismaNarrativeRepository } from "@/lib/narrative/persistence/prisma-repository";
+
+describe("PrismaNarrativeRepository", () => {
+	it("maps session scalar fields and JSON world state", async () => {
+		const fakePrisma = {
+			narrativeSession: {
+				findUnique: async () => ({
+					id: "SESSION_A",
+					ownerId: "USER_A",
+					notoriety: 25,
+					level: 4,
+					ledgerVersion: 7,
+					worldStateJson: "{\"health\":12}",
+				}),
+			},
+		} as unknown as PrismaClient;
+		const repository = new PrismaNarrativeRepository(fakePrisma);
+
+		expect(await repository.loadSession("SESSION_A")).toEqual({
+			id: "SESSION_A",
+			ownerId: "USER_A",
+			notoriety: 25,
+			level: 4,
+			ledgerVersion: 7,
+			worldState: { health: 12 },
+		});
+	});
+
+	it("maps a persisted ledger row's sourceFactIds back into a LedgerEntry", async () => {
+		const fakePrisma = {
+			ledgerEntryRow: {
+				findMany: async () => [
+					{
+						timestampTick: 4,
+						summary: "The gate opened.",
+						involvedEntities: ["Ari"],
+						sourceFactIds: ["GATE_OPENED"],
+						confidence: 0.9,
+					},
+				],
+			},
+		} as unknown as PrismaClient;
+		const repository = new PrismaNarrativeRepository(fakePrisma);
+
+		expect(await repository.loadLedger("SESSION_A")).toEqual([
+			{
+				timestampTick: 4,
+				summary: "The gate opened.",
+				involvedEntities: ["Ari"],
+				sourceFactIds: ["GATE_OPENED"],
+				confidence: 0.9,
+			},
+		]);
+	});
+
+	it("persists a ledger entry's sourceFactIds through the versioned writer", async () => {
+		const createCalls: unknown[] = [];
+		const fakeTransaction = {
+			narrativeSession: {
+				findUnique: async () => ({ id: "SESSION_A", ledgerVersion: 0 }),
+				updateMany: async () => ({ count: 1 }),
+			},
+			ledgerEntryRow: {
+				create: async (args: unknown) => {
+					createCalls.push(args);
+				},
+			},
+		};
+		const fakePrisma = {
+			$transaction: async (fn: (transaction: unknown) => Promise<unknown>) => fn(fakeTransaction),
+		} as unknown as PrismaClient;
+		const repository = new PrismaNarrativeRepository(fakePrisma);
+
+		await repository.withVersion("SESSION_A", 0, async (writer) => {
+			await writer.addLedgerEntry("SESSION_A", {
+				timestampTick: 4,
+				summary: "The gate opened.",
+				involvedEntities: ["Ari"],
+				sourceFactIds: ["GATE_OPENED"],
+				confidence: 0.9,
+			});
+		});
+
+		expect(createCalls).toEqual([
+			{
+				data: {
+					sessionId: "SESSION_A",
+					timestampTick: 4,
+					summary: "The gate opened.",
+					involvedEntities: ["Ari"],
+					sourceFactIds: ["GATE_OPENED"],
+					confidence: 0.9,
+				},
+			},
+		]);
+	});
+});

@@ -9,6 +9,28 @@ export type ParsedCharacterStatusFooter = {
 	inventory: string;
 };
 
+const inventoryHeaderPattern = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:Inventory|Currency)(?:\*\*)?\s*:/i;
+const inventoryItemLinePattern = /^\s*(?:[-*]\s*)?.+?\s+x\d+\b.*(?:\((?:equipped|stowed)\)|\[(?:condition|durability)\s*:|\b(?:condition|durability)\s*:).*$/i;
+const standaloneCurrencyLinePattern = /^\s*(?:[-*]\s*)?\d+\s*(?:cp|sp|gp|pp|copper|silver|gold|platinum)\b.*$/i;
+
+/**
+ * Removes model-emitted inventory listings from player-facing transcript text.
+ * @param responseText Model or persisted transcript text.
+ * @returns Text with standalone inventory, currency, and item-state lines removed.
+ */
+export function stripInventoryLines(responseText: string): string {
+	return responseText
+		.split(/\r?\n/u)
+		.filter((line) =>
+			!inventoryHeaderPattern.test(line) &&
+			!inventoryItemLinePattern.test(line) &&
+			!standaloneCurrencyLinePattern.test(line),
+		)
+		.join("\n")
+	.replace(/\n{3,}/gu, "\n\n")
+	.trim();
+}
+
 /**
  * Extracts State, STR, DEX, END, TAL, and Inventory from a Gemini response footer.
  * @param responseText Complete Gemini response, including its required status footer.

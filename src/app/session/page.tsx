@@ -66,6 +66,10 @@ export default async function SessionPage({ searchParams }: SessionPageProps) {
 			</main>
 		);
 	}
+	const playerCharacterNames = await prisma.character.findMany({
+		where: { campaign_id: campaign.id },
+		select: { name: true },
+	});
 
 	return (
 		<SessionClient
@@ -81,6 +85,7 @@ export default async function SessionPage({ searchParams }: SessionPageProps) {
 				participants: campaign.encounterParticipants.map((participant) => ({ id: participant.id, characterId: participant.characterId, name: participant.name, kind: participant.kind, initiative: participant.initiative })),
 			}}
 			username={session.user.name ?? "Adventurer"}
+			playerCharacterNames={playerCharacterNames.map((entry) => entry.name)}
 			character={{
 				...character,
 				inventoryItems: character.inventoryItems.map((entry) => ({
@@ -90,10 +95,11 @@ export default async function SessionPage({ searchParams }: SessionPageProps) {
 			}}
 			messages={campaign.messages.map((entry) => ({
 				id: entry.id,
-				role: entry.role === "user" || entry.role === "ai" || entry.role === "system"
+				role: entry.role === "user" || entry.role === "ai" || entry.role === "system" || entry.role === "npc"
 					? entry.role
 					: "system",
 				content: entry.content,
+				speakerName: entry.speakerName,
 				timestamp: entry.timestamp.toISOString(),
 			}))}
 		/>

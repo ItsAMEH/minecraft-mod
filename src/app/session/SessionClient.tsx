@@ -1,27 +1,120 @@
 /** Interactive campaign transcript, chat input, action bar, and character sheet. */
 "use client";
 
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import Image from "next/image";
 import { toggleInventoryEquipment } from "@/app/actions/inventoryActions";
 import ActionBar, { type ActionMessage } from "@/components/ui/ActionBar";
 import AccountControls from "@/components/ui/AccountControls";
 import GeneratedItemIcon from "@/components/ui/GeneratedItemIcon";
+import SkillCheckDice from "@/components/ui/SkillCheckDice";
 import {
 	calculateArmorClass,
 	calculateEffectiveAbilityScore,
 	readItemStatModifiers,
 } from "@/lib/engine/rules";
-import { stripConditionMetadata } from "@/lib/ai/parser";
+import { stripConditionMetadata, stripInventoryLines } from "@/lib/ai/parser";
 import type { ParsedCharacterStatusFooter } from "@/lib/ai/parser";
+import { inferAttributedNpcSpeaker, isValidNpcSpeakerName, parseTranscriptSegments } from "@/lib/ai/transcript";
+import { parseSkillChecks, type SkillCheckResult } from "@/lib/engine/skillChecks";
 
 type SessionMessage = {
 	id: string;
-	role: "user" | "ai" | "system";
+	role: "user" | "ai" | "system" | "npc";
 	content: string;
 	timestamp: string;
+	speakerName?: string | null;
 };
+
+type TranscriptDisplayEntry = {
+	id: string;
+	role: SessionMessage["role"];
+	content: string;
+	speakerName?: string | null;
+	playerName: string;
+	isCurrentPlayer: boolean;
+};
+
+type TranscriptBubbleProps = {
+	entry: TranscriptDisplayEntry;
+	portraitDataUrl: string | null;
+};
+
+type NpcPalette = {
+	avatar: string;
+	bubble: string;
+	name: string;
+};
+
+const npcPalettes: NpcPalette[] = [
+	{ avatar: "border-emerald-200/50 bg-emerald-300 text-emerald-950", bubble: "border-emerald-300/30 bg-emerald-950/70", name: "text-emerald-300" },
+	{ avatar: "border-sky-200/50 bg-sky-300 text-sky-950", bubble: "border-sky-300/30 bg-sky-950/70", name: "text-sky-300" },
+	{ avatar: "border-rose-200/50 bg-rose-300 text-rose-950", bubble: "border-rose-300/30 bg-rose-950/70", name: "text-rose-300" },
+	{ avatar: "border-violet-200/50 bg-violet-300 text-violet-950", bubble: "border-violet-300/30 bg-violet-950/70", name: "text-violet-300" },
+	{ avatar: "border-cyan-200/50 bg-cyan-300 text-cyan-950", bubble: "border-cyan-300/30 bg-cyan-950/70", name: "text-cyan-300" },
+	{ avatar: "border-orange-200/50 bg-orange-300 text-orange-950", bubble: "border-orange-300/30 bg-orange-950/70", name: "text-orange-300" },
+	{ avatar: "border-lime-200/50 bg-lime-300 text-lime-950", bubble: "border-lime-300/30 bg-lime-950/70", name: "text-lime-300" },
+	{ avatar: "border-fuchsia-200/50 bg-fuchsia-300 text-fuchsia-950", bubble: "border-fuchsia-300/30 bg-fuchsia-950/70", name: "text-fuchsia-300" },
+];
+
+/** Selects a repeatable visual palette for an NPC name. */
+function getNpcPalette(name: string): NpcPalette {
+	let hash = 0;
+	for (const character of name.toLocaleLowerCase()) {
+		hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+	}
+	return npcPalettes[hash % npcPalettes.length];
+}
+
+/** Returns up to two initials for the NPC avatar badge. */
+function getNpcInitials(name: string): string {
+	const words = name.trim().split(/\s+/).filter(Boolean);
+	const initials = words.length > 1
+		? `${words[0][0]}${words.at(-1)?.[0] ?? ""}`
+		: name.trim().slice(0, 2);
+	return initials.toLocaleUpperCase();
+}
+
+/** Renders one preprocessed transcript entry without rerunning markdown on keystrokes. */
+const TranscriptBubble = memo(function TranscriptBubble({ entry, portraitDataUrl }: TranscriptBubbleProps) {
+	const isUser = entry.role === "user" || entry.role === "system";
+	const isPlayer = entry.role === "user";
+	const isNpc = entry.role === "npc";
+	const speakerName = entry.speakerName?.trim() || "Unknown NPC";
+	const npcPalette = isNpc ? getNpcPalette(speakerName) : null;
+	const bubbleClass = isUser
+		? "text-sm leading-6 rounded-br-sm bg-amber-300 text-slate-950"
+		: isNpc
+			? `dm-narrative rounded-bl-sm border ${npcPalette?.bubble ?? ""} text-slate-100`
+			: "dm-narrative rounded-bl-sm border border-slate-700 bg-slate-900 text-slate-200";
+
+	return (
+		<div className={`flex items-end gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
+			{isNpc ? <span aria-label={`${speakerName} avatar`} className={`flex size-[34px] shrink-0 items-center justify-center rounded-full border text-[10px] font-bold ${npcPalette?.avatar ?? ""}`}>{getNpcInitials(speakerName)}</span> : !isUser ? <Image src="/dungeon-master.svg" alt="Dungeon Master" width={34} height={34} className="size-[34px] shrink-0 rounded-full border border-amber-200/30" /> : null}
+			<article className={`max-w-[85%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${bubbleClass}`}>
+				<p className={`mb-1 text-xs font-bold uppercase tracking-[0.2em] ${isPlayer ? "text-black" : isNpc ? npcPalette?.name : "text-amber-300"}`}>
+					{isPlayer ? entry.playerName : entry.role === "system" ? "System Action" : isNpc ? speakerName : "Dungeon Master"}
+				</p>
+				{isPlayer ? <p className="whitespace-pre-wrap">{entry.content}</p> : <ReactMarkdown>{entry.content}</ReactMarkdown>}
+			</article>
+			{isUser ? (entry.isCurrentPlayer && portraitDataUrl ? <Image src={portraitDataUrl} alt={`${entry.playerName} portrait`} width={34} height={34} unoptimized className="size-[34px] shrink-0 rounded-full border border-amber-200/30 object-cover" /> : <span aria-label={`${entry.playerName} avatar`} className="flex size-[34px] shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-slate-800 text-xs font-bold text-amber-200">{entry.playerName.slice(0, 1).toLocaleUpperCase()}</span>) : null}
+		</div>
+	);
+});
+
+/** Validates a persisted transcript entry received through the chat API. */
+function isSessionMessage(value: unknown): value is SessionMessage {
+	if (typeof value !== "object" || value === null) {
+		return false;
+	}
+	const message = value as Record<string, unknown>;
+	return typeof message.id === "string"
+		&& (message.role === "user" || message.role === "ai" || message.role === "system" || message.role === "npc")
+		&& typeof message.content === "string"
+		&& typeof message.timestamp === "string"
+		&& (message.speakerName === undefined || message.speakerName === null || typeof message.speakerName === "string");
+}
 
 type SessionCurrency = {
 	copper: number;
@@ -79,6 +172,7 @@ type SessionClientProps = {
 	character: SessionCharacter;
 	messages: SessionMessage[];
 	username: string;
+	playerCharacterNames: string[];
 };
 
 type ClientInventoryState = {
@@ -137,11 +231,11 @@ const equipmentSlots = [
 ] as const;
 
 function stripCharacterStatusFooter(content: string): string {
-	return stripConditionMetadata(content)
+	return stripInventoryLines(stripConditionMetadata(content)
 		.replace(/---\s*\*\*Character Status\*\*[^]*?---\s*/gi, "")
 		.replace(/(?:^|\n)\s*(?:---\s*)?(?:\*\*)?Character Status(?:\*\*)?\s+State\s*:[\s\S]*?\n\s*Inventory\s*:\s*[^\n]*(?:\n|$)(?:\s*Currency\s*:\s*[^\n]*(?:\n|$))?/i, "\n")
 		.replace(/\n{3,}/g, "\n\n")
-		.trim();
+		.trim());
 }
 
 /**
@@ -165,7 +259,7 @@ function summarizePlotForDisplay(plot: string): string {
 
 /**
  * Renders the campaign transcript and coordinates chat and initialization requests.
- * @param props Campaign, current character, initial messages, and account display name.
+ * @param props Campaign, current character, initial messages, roster names, and account display name.
  * @returns Responsive gameplay client with an interactive character sheet.
  * @sideEffects Calls session APIs and server actions and updates local transcript state.
  */
@@ -174,6 +268,7 @@ export default function SessionClient({
 	character,
 	messages: initialMessages,
 	username,
+	playerCharacterNames,
 }: SessionClientProps) {
 	const [messages, setMessages] = useState(initialMessages);
 	const [message, setMessage] = useState("");
@@ -192,7 +287,10 @@ export default function SessionClient({
 	const initializedCampaign = useRef<string | null>(null);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
 	const logEndRef = useRef<HTMLDivElement>(null);
-	const inventoryPropVersion = JSON.stringify({ items: character.inventoryItems, currency: character.currency });
+	const inventoryPropVersion = useMemo(
+		() => JSON.stringify({ items: character.inventoryItems, currency: character.currency }),
+		[character.inventoryItems, character.currency],
+	);
 	const freshServerInventory = clientInventoryState?.source === inventoryPropVersion
 		? clientInventoryState
 		: null;
@@ -207,7 +305,63 @@ export default function SessionClient({
 	const effectiveStrength = calculateEffectiveAbilityScore(currentCharacter.strength, inventoryItems, "strength");
 	const effectiveDexterity = calculateEffectiveAbilityScore(currentCharacter.dexterity, inventoryItems, "dexterity");
 	const effectiveArmorClass = calculateArmorClass(currentCharacter.armor_class, currentCharacter.dexterity, inventoryItems);
-	const shouldShowOpeningPlaceholder = isInitializing && !messages.some((entry) => entry.role === "ai");
+	const knownNpcNames = useMemo(() => [...new Set(messages.flatMap((entry) =>
+		entry.role === "npc" && entry.speakerName && isValidNpcSpeakerName(entry.speakerName)
+			? [entry.speakerName]
+			: [],
+	))], [messages]);
+	const latestSkillCheck = useMemo(() => messages.reduce<SkillCheckResult | null>((latest, entry) => {
+		if (entry.role !== "ai") {
+			return latest;
+		}
+		return parseSkillChecks(stripCharacterStatusFooter(entry.content), entry.id).at(-1) ?? latest;
+	}, null), [messages]);
+	const transcriptDisplayEntries = useMemo(() => messages.flatMap((messageEntry, messageIndex) => {
+		const previousNarration = messages[messageIndex - 1]?.role === "ai" ? messages[messageIndex - 1].content : "";
+		const nextNarration = messages[messageIndex + 1]?.role === "ai" ? messages[messageIndex + 1].content : "";
+		const displayEntries = messageEntry.id === streamingMessageId
+			? parseTranscriptSegments(messageEntry.content, true, playerCharacterNames, knownNpcNames).map((segment, index) => ({
+				...messageEntry,
+				id: `${messageEntry.id}-segment-${index}`,
+				role: segment.role,
+				content: segment.content,
+				speakerName: segment.speakerName,
+			}))
+			: messageEntry.role === "ai"
+				? parseTranscriptSegments(messageEntry.content, false, playerCharacterNames, knownNpcNames).map((segment, index) => ({
+					...messageEntry,
+					id: `${messageEntry.id}-segment-${index}`,
+					role: segment.role,
+					content: segment.content,
+					speakerName: segment.speakerName,
+				}))
+				: [messageEntry];
+		return displayEntries.map((entry) => {
+			const isNpc = entry.role === "npc";
+			const storedSpeakerName = entry.speakerName?.trim() ?? "";
+			const isPlaceholderSpeaker = /^(?:you|player|player character)$/i.test(storedSpeakerName);
+			const isUnresolvedSpeaker = isNpc && (isPlaceholderSpeaker || !knownNpcNames.some((name) => name.toLocaleLowerCase() === storedSpeakerName.toLocaleLowerCase()));
+			const contextBefore = isUnresolvedSpeaker
+				? messages.slice(Math.max(0, messageIndex - 12), messageIndex).map((message) => message.content).join("\n")
+				: previousNarration;
+			const contextAfter = isUnresolvedSpeaker
+				? messages.slice(messageIndex + 1, messageIndex + 4).map((message) => message.content).join("\n")
+				: nextNarration;
+			const contextualSpeaker = isUnresolvedSpeaker
+				? inferAttributedNpcSpeaker(contextBefore, contextAfter, playerCharacterNames, knownNpcNames)
+				: null;
+			const speakerName = contextualSpeaker ?? (isPlaceholderSpeaker ? "Unknown NPC" : storedSpeakerName || "Unknown NPC");
+			const playerName = entry.speakerName?.trim() || currentCharacter.name;
+			return {
+				...entry,
+				content: stripCharacterStatusFooter(entry.content),
+				speakerName: isNpc ? speakerName : entry.speakerName,
+				playerName,
+				isCurrentPlayer: playerName === currentCharacter.name,
+			};
+		});
+	}), [messages, streamingMessageId, playerCharacterNames, knownNpcNames, currentCharacter.name]);
+	const shouldShowOpeningPlaceholder = isInitializing && !messages.some((entry) => entry.role === "ai" || entry.role === "npc");
 
 	useEffect(() => {
 		logEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -241,6 +395,7 @@ export default function SessionClient({
 				const data = (await response.json()) as {
 					mode?: "opening" | "recap";
 					text?: unknown;
+					messages?: unknown;
 					summary?: unknown;
 					inventoryItems?: unknown;
 					currency?: unknown;
@@ -253,12 +408,14 @@ export default function SessionClient({
 					throw new Error(typeof data.error === "string" ? data.error : "The session could not be initialized.");
 				}
 
-				if (data.mode === "opening" && typeof data.text === "string") {
+				if (data.mode === "opening" && (typeof data.text === "string" || Array.isArray(data.messages))) {
 					updateInventory(data.inventoryItems, data.currency, data.characterStatus, data.characterStats);
-					setMessages((current) => [
-						...current,
-						{ id: `opening-${Date.now()}`, role: "ai", content: data.text as string, timestamp: new Date().toISOString() },
-					]);
+					const openingMessages = Array.isArray(data.messages) ? data.messages.filter(isSessionMessage) : [];
+					setMessages((current) => openingMessages.length > 0
+						? [...current, ...openingMessages]
+						: typeof data.text === "string"
+							? [...current, { id: `opening-${Date.now()}`, role: "ai", content: data.text, timestamp: new Date().toISOString() }]
+							: current);
 				} else if (data.mode === "recap" && typeof data.summary === "string") {
 					setRecap(data.summary);
 					updateInventory(undefined, undefined, data.characterStatus, data.characterStats);
@@ -294,6 +451,7 @@ export default function SessionClient({
 			role: "user",
 			content: text,
 			timestamp: new Date().toISOString(),
+			speakerName: currentCharacter.name,
 		};
 		setMessage("");
 		setError(null);
@@ -354,24 +512,30 @@ export default function SessionClient({
 				if (parsed.event === "metadata") {
 					const metadata = JSON.parse(parsed.data) as {
 						marker?: unknown;
-						text?: unknown;
+						messages?: unknown;
 						inventoryItems?: unknown;
 						currency?: unknown;
 						characterStatus?: unknown;
 					};
-					if (metadata.marker !== "[METADATA]" || typeof metadata.text !== "string") {
+					if (metadata.marker !== "[METADATA]" || !Array.isArray(metadata.messages)) {
 						throw new Error("The Dungeon Master returned incomplete stream metadata.");
 					}
-					receivedMetadata = true;
-					streamedText = metadata.text;
-					if (!streamedId) {
-						streamedId = `streaming-ai-${Date.now()}`;
-						streamedMessageIdForRequest = streamedId;
-						setStreamingMessageId(streamedId);
-						setMessages((current) => [...current, { id: streamedId as string, role: "ai", content: streamedText, timestamp: new Date().toISOString() }]);
-					} else {
-						setMessages((current) => current.map((entry) => entry.id === streamedId ? { ...entry, content: streamedText } : entry));
+					const transcriptMessages = metadata.messages.filter(isSessionMessage);
+					if (transcriptMessages.length !== metadata.messages.length) {
+						throw new Error("The Dungeon Master returned invalid transcript entries.");
 					}
+					receivedMetadata = true;
+					setMessages((current) => {
+						const streamedIndex = streamedId ? current.findIndex((entry) => entry.id === streamedId) : -1;
+						if (streamedIndex < 0) {
+							return [...current, ...transcriptMessages];
+						}
+						return [
+							...current.slice(0, streamedIndex),
+							...transcriptMessages,
+							...current.slice(streamedIndex + 1),
+						];
+					});
 					updateInventory(metadata.inventoryItems, metadata.currency, metadata.characterStatus);
 				}
 			};
@@ -492,20 +656,12 @@ export default function SessionClient({
 								</div>
 							) : null}
 
-							{messages.map((entry) => {
-												const isUser = entry.role === "user" || entry.role === "system";
-								const content = stripCharacterStatusFooter(entry.content);
-								return (
-											<div key={entry.id} className={`flex items-end gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
-													{!isUser ? <Image src="/dungeon-master.svg" alt="Dungeon Master" width={34} height={34} className="size-[34px] shrink-0 rounded-full border border-amber-200/30" /> : null}
-													<article className={`max-w-[85%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${isUser ? "text-sm leading-6 rounded-br-sm bg-amber-300 text-slate-950" : "dm-narrative rounded-bl-sm border border-slate-700 bg-slate-900 text-slate-200"}`}>
-														{entry.role !== "user" ? <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.2em] text-amber-300">{entry.role === "system" ? "System Action" : "Dungeon Master"}</p> : null}
-															{isUser ? <p className="whitespace-pre-wrap">{content}</p> : <ReactMarkdown>{content}</ReactMarkdown>}
-										</article>
-														{isUser ? (currentCharacter.portraitDataUrl ? <Image src={currentCharacter.portraitDataUrl} alt={`${currentCharacter.name} portrait`} width={34} height={34} unoptimized className="size-[34px] shrink-0 rounded-full border border-amber-200/30 object-cover" /> : <span aria-label={`${currentCharacter.name} avatar`} className="flex size-[34px] shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-slate-800 text-xs font-bold text-amber-200">{currentCharacter.name.slice(0, 1).toLocaleUpperCase()}</span>) : null}
-									</div>
-								);
-							})}
+							{transcriptDisplayEntries.map((entry) => (
+								<TranscriptBubble key={entry.id} entry={entry} portraitDataUrl={currentCharacter.portraitDataUrl} />
+							))}
+							{streamingMessageId && !transcriptDisplayEntries.some((entry) => entry.id.startsWith(`${streamingMessageId}-segment-`)) ? (
+								<div key={`${streamingMessageId}-placeholder`} className="self-start rounded-2xl border border-slate-700 bg-slate-900 px-4 py-3 text-sm text-slate-400">The Dungeon Master is speaking...</div>
+							) : null}
 
 							{isSending && !streamingMessageId ? <div className="flex justify-start"><div className="rounded-2xl rounded-bl-sm border border-slate-700 bg-slate-900 px-4 py-3 text-sm text-slate-400">The Dungeon Master is thinking...</div></div> : null}
 							<div ref={logEndRef} />
@@ -560,6 +716,7 @@ export default function SessionClient({
 					</div>
 
 					{sheetTab === "character" ? (
+						<div>
 						<div className="mt-5 rounded-xl border border-slate-800 bg-slate-950/70 p-5">
 							{currentCharacter.portraitDataUrl ? <div className="relative mb-5 aspect-[4/3] overflow-hidden rounded-lg border border-slate-800"><Image src={currentCharacter.portraitDataUrl} alt={`${currentCharacter.name} portrait`} fill unoptimized sizes="320px" className="object-cover object-[center_35%]" /></div> : null}
 							<h2 className="text-xl font-semibold text-white">{character.name}</h2>
@@ -588,6 +745,8 @@ export default function SessionClient({
 									["CHA", calculateEffectiveAbilityScore(currentCharacter.charisma, inventoryItems, "charisma")],
 								] as const).map(([label, value]) => <div key={label} className="flex justify-between pr-3"><dt className="text-slate-500">{label}</dt><dd className="font-semibold text-slate-200">{value} / 20</dd></div>)}
 							</dl>
+						</div>
+						{latestSkillCheck ? <SkillCheckDice key={latestSkillCheck.id} check={latestSkillCheck} /> : null}
 						</div>
 					) : (
 						<div className="mt-5 space-y-6">
