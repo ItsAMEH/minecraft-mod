@@ -1,8 +1,10 @@
-/** Authenticated, campaign-scoped Hugging Face chat endpoint with Gemini-backed retrieval. */
+/** Authenticated, campaign-scoped Gemini chat endpoint with Gemini-backed retrieval. */
+import { GoogleGenAI } from "@google/genai";
 import { getServerSession } from "next-auth";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
+import { generateGeminiContentStreamWithFallback } from "@/lib/ai/gemini";
 import { parseFactLedger } from "@/lib/ai/facts";
 import { parseLootResponse } from "@/lib/ai/loot";
 import { parseCampaignMemory } from "@/lib/ai/memory";
@@ -12,13 +14,7 @@ import { normalizeStoredTranscriptMessages, parseTranscriptSegments } from "@/li
 import { embedCampaignFacts, persistCampaignFacts } from "@/lib/ai/persistFacts";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
-import {
-	classifyHuggingFaceError,
-	createHuggingFaceChatStream,
-	isHuggingFaceRateLimitError,
-	shouldRetryHuggingFaceError,
-	type HuggingFaceChatMessage,
-} from "@/lib/ai/huggingface";
+import { classifyGeminiError } from "@/lib/ai/providerErrors";
 import type { EncounterState } from "@/lib/engine/rules";
 import { prisma } from "@/lib/prisma";
 import { getDirector } from "@/lib/narrative/server/container";
@@ -30,7 +26,7 @@ type ChatRequest = {
 };
 
 const streamMarkers = ["```loot-json", "```campaign-memory", "**Character Status**", "---\n**Character Status**", "---\r\n**Character Status**", "[[NPC_DIALOGUE:", "[NPC Dialogue:"];
-const providerTimeoutMs = 60_000;
+const staleRequestTimeoutMs = 120_000;
 /** Assumed real seconds per campaign turn, feeding the Narrative Director's tension clock. */
 const NARRATIVE_TICK_SECONDS = 60;
 /** Raw tension sample (0-1) supplied to the Director while the campaign is in combat. */
@@ -84,14 +80,14 @@ function writeSseEvent(controller: ReadableStreamDefaultController<Uint8Array>, 
 }
 
 /**
- * Normalizes persisted transcript messages to Hugging Face's user/assistant sequence.
+ * Normalizes persisted transcript messages to Gemini's user/assistant turn sequence.
  * @param messages Campaign history ordered oldest first.
  * @returns Validated role turns with adjacent same-role entries combined.
  */
 function buildChatHistory(
 	messages: Array<{ role: string; content: string; speakerName?: string | null }>,
-): Array<Pick<HuggingFaceChatMessage, "role" | "content">> {
-	const turns: Array<Pick<HuggingFaceChatMessage, "role" | "content">> = [];
+): Array<{ role: "user" | "assistant"; content: string }> {
+	const turns: Array<{ role: "user" | "assistant"; content: string }> = [];
 	for (const entry of messages) {
 		const role = entry.role === "ai" || entry.role === "npc" ? "assistant" : "user";
 		const text = entry.role === "system"
@@ -215,14 +211,12 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "Message text is required." }, { status: 400 });
 	}
 
-	const huggingFaceToken = process.env.HF_TOKEN?.trim();
-	const huggingFaceModel = process.env.HF_MODEL?.trim();
-	if (!huggingFaceToken || !huggingFaceModel) {
-		return NextResponse.json({ error: "HF_TOKEN and HF_MODEL are required for campaign chat." }, { status: 500 });
+	const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+	if (!geminiApiKey) {
+		return NextResponse.json({ error: "GEMINI_API_KEY is required for campaign chat, retrieval, and fact embeddings." }, { status: 500 });
 	}
-	if (!process.env.GEMINI_API_KEY) {
-		return NextResponse.json({ error: "GEMINI_API_KEY is required for campaign retrieval and fact embeddings." }, { status: 500 });
-	}
+	const gemini = new GoogleGenAI({ apiKey: geminiApiKey });
+	const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
 
 	const campaign = await prisma.campaign.findFirst({
 		where: {
@@ -266,7 +260,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 	}
 
 	const requestId = randomUUID();
-	const staleRequestAt = new Date(Date.now() - providerTimeoutMs * 2);
+	const staleRequestAt = new Date(Date.now() - staleRequestTimeoutMs);
 	const lock = await prisma.campaign.updateMany({
 		where: { id: campaign.id, OR: [{ activeRequestId: null }, { activeRequestAt: { lt: staleRequestAt } }] },
 		data: { activeRequestId: requestId, activeRequestAt: new Date() },
@@ -362,10 +356,10 @@ export async function POST(request: Request): Promise<NextResponse> {
 	} else {
 		historicalTurns.push({ role: "user", content: latestUserMessage });
 	}
-	const chatMessages: HuggingFaceChatMessage[] = [
-		{ role: "system", content: systemInstruction },
-		...historicalTurns,
-	];
+	const geminiContents = historicalTurns.map((turn) => ({
+		role: turn.role === "assistant" ? "model" as const : "user" as const,
+		parts: [{ text: turn.content }],
+	}));
 
 	const encoder = new TextEncoder();
 	const stream = new ReadableStream<Uint8Array>({
@@ -374,50 +368,15 @@ export async function POST(request: Request): Promise<NextResponse> {
 			let emittedLength = 0;
 			const requestStartedAt = Date.now();
 			try {
-				// Open the SSE response before awaiting Hugging Face so a provider delay never looks like a frozen browser.
+				// Open the SSE response before awaiting Gemini so a provider delay never looks like a frozen browser.
 				writeSseEvent(controller, encoder, "status", { message: "The Dungeon Master is preparing a response..." });
-				let responseStream: AsyncGenerator<string, void, unknown> | undefined;
-				let lastProviderError: unknown;
-				for (let attempt = 1; attempt <= 2; attempt += 1) {
-					const controller = new AbortController();
-					let timeoutId: ReturnType<typeof setTimeout> | undefined;
-					try {
-						const providerStream = createHuggingFaceChatStream({
-							token: huggingFaceToken,
-							model: huggingFaceModel,
-							messages: chatMessages,
-							signal: controller.signal,
-						});
-						responseStream = await Promise.race([
-							providerStream,
-							new Promise<never>((_, reject) => {
-								timeoutId = setTimeout(() => {
-									controller.abort();
-									reject(new Error("Hugging Face did not start responding within 60 seconds."));
-								}, providerTimeoutMs);
-							}),
-						]);
-						lastProviderError = undefined;
-						break;
-					} catch (error) {
-						lastProviderError = error;
-						if (isHuggingFaceRateLimitError(error) || !shouldRetryHuggingFaceError(error)) {
-							break;
-						}
-						if (attempt < 2) {
-							await new Promise((resolve) => setTimeout(resolve, 400));
-						}
-					} finally {
-						if (timeoutId) {
-							clearTimeout(timeoutId);
-						}
-					}
-				}
-				if (!responseStream) {
-					throw lastProviderError instanceof Error ? lastProviderError : new Error("Hugging Face did not start responding.");
-				}
-				console.info("Hugging Face stream started", { campaignId: campaign.id, requestId, model: huggingFaceModel, timeToStreamMs: Date.now() - requestStartedAt });
-				for await (const chunkText of responseStream) {
+				console.info("Gemini stream started", { campaignId: campaign.id, requestId, model: primaryModel });
+				const responseStream = generateGeminiContentStreamWithFallback(gemini, {
+					contents: geminiContents,
+					config: { systemInstruction },
+				});
+				for await (const chunk of responseStream) {
+					const chunkText = chunk.text;
 					if (!chunkText) {
 						continue;
 					}
@@ -524,12 +483,12 @@ export async function POST(request: Request): Promise<NextResponse> {
 					requestId,
 				});
 				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });
-				console.info("Hugging Face turn persisted", { campaignId: campaign.id, requestId, totalMs: Date.now() - requestStartedAt });
+				console.info("Gemini turn persisted", { campaignId: campaign.id, requestId, totalMs: Date.now() - requestStartedAt });
 				controller.close();
 			} catch (error) {
-				console.error("Hugging Face content stream failed:", error);
+				console.error("Gemini content stream failed:", error);
 				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });
-				const failure = classifyHuggingFaceError(error);
+				const failure = classifyGeminiError(error);
 				writeSseEvent(controller, encoder, "error", {
 					error: failure.message,
 				});

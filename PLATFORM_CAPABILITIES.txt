@@ -10,9 +10,8 @@ migration history is archived under prisma/sqlite-migrations-legacy. The Vercel
 project minecraft-mod is linked to the GitHub repository and its Production
 DATABASE_URL and DATABASE_URL_UNPOOLED target the imported app database; the
 Vercel integration-provisioned Development URLs remain unchanged. Production
-HF_TOKEN and HF_MODEL are configured for openai/gpt-oss-120b:fastest. Production
-GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, GEMINI_API_KEY, NEXTAUTH_SECRET, and
-NEXTAUTH_URL are configured in Vercel. Production is deployed at
+GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, GEMINI_API_KEY, GEMINI_MODEL,
+GEMINI_FALLBACK_MODEL, NEXTAUTH_SECRET, and NEXTAUTH_URL are configured in Vercel. Production is deployed at
 https://minecraft-mod-green.vercel.app. An unauthenticated request redirects to
 the app sign-in route, and /api/auth/providers confirms Google is enabled.
 Campaign creation had failed in Production with Prisma P2028 on POST /lobby. The
@@ -21,10 +20,11 @@ campaign transaction now allows up to 10 seconds to acquire a connection and
 GitHub no-reply identity, pushed to main, and deployed successfully through
 Vercel's Git integration. The build is Ready; authenticated campaign creation
 still needs an end-to-end user check.
-Player-facing /api/chat narration now uses Hugging Face Inference Providers;
-configure HF_TOKEN and HF_MODEL before live requests. Gemini remains required
-for retrieval embeddings, session initialization, and artwork. Google OAuth
-access is still subject to the consent screen's testing/publishing status.
+Player-facing chat and session initialization now use Gemini text generation,
+with gemini-3.5-flash-lite primary and gemini-3.1-flash-lite fallback on quota
+errors before output. Gemini embeddings and artwork remain separate API calls.
+Google OAuth access is still subject to the consent screen's testing/publishing
+status.
 
 The RAG system and the standalone Narrative/NarrativeDirector module now run
 in parallel without conflict. The working copy of prisma/schema.prisma had
@@ -35,7 +35,7 @@ the existing dev.db, which already had every underlying table applied.
 The campaign chat endpoint (src/app/api/chat/route.ts) now retrieves relevant
 older transcript history and unresolved CampaignFact rows via the shared
 narrative retrieval primitives (BM25 + Gemini embeddings + reciprocal rank
-fusion + reranking) and injects them into the Hugging Face chat system message as a
+fusion + reranking) and injects them into the Gemini chat system instruction as a
 "Retrieved Context" section. The Dungeon Master prompt (src/lib/ai/prompts.ts)
 now also documents a pinned-facts-json block; the model's new/resolved facts
 are parsed (src/lib/ai/facts.ts), embedded, and persisted into CampaignFact
@@ -61,7 +61,7 @@ tags, setting, party/RAG entities, and active fact IDs surfaced by this turn's R
 retrieval. Event predicates use the current party level and retrieved fact IDs;
 notoriety and cooldowns remain in the NarrativeSession. A triggered event's
 promptFragment (at most one per turn) is added to the system instruction for the
-Campaign's single logical Hugging Face narration flow, for both player and system turns.
+Campaign's single logical Gemini narration flow, for both player and system turns.
 The Campaign chat route remains the sole source of player-facing prose. Director
 failures are caught and logged without blocking the Campaign response. Missing
 dedicated NARRATIVE_* overrides now default from GEMINI_API_KEY and validated
@@ -70,10 +70,10 @@ because those optional overrides are absent. Mocked /api/chat integration tests
 verify retrieved facts reach chat narration and the Director, and triggered event cues
 reach narration; live provider calls are not exercised by those tests.
 
-Gemini remains configured for session initialization, embeddings, and generated
-artwork. Player-facing campaign narration is wired to Hugging Face and requires
-HF_TOKEN plus an HF_MODEL available through Inference Providers. Remaining
-product limitations are listed in Section 13; this is not production-hardened.
+Player-facing campaign narration and session initialization use Gemini 3.5 Flash
+Lite with Gemini 3.1 Flash Lite quota fallback. Gemini embeddings and generated
+artwork remain enabled. Remaining product limitations are listed in Section 13;
+this is not production-hardened.
 
 Narrative event cooldowns now survive process restarts. NarrativeSession stores
 nextEventEligibleAtSeconds (migration 20261001023030_persist_narrative_event_refractory);
@@ -108,9 +108,10 @@ The project uses:
 	source database remains preserved at prisma/dev.db.
 - Auth.js / NextAuth v4 with the Prisma adapter and Google OAuth; username-only
 	credentials remain available only in local development.
-- Hugging Face Inference Providers for player-facing campaign chat.
-- The official @google/genai SDK for retrieval embeddings, session initialization,
-  and image generation.
+- The official @google/genai SDK for player-facing campaign chat, session
+	initialization, retrieval embeddings, and image generation.
+- Gemini 3.5 Flash Lite is the primary text model; Gemini 3.1 Flash Lite is used
+	as quota fallback before any response text is emitted.
 - GEMINI_IMAGE_MODEL optionally selects the image model and defaults to
 	gemini-2.5-flash-image for portraits, campaign backgrounds, and item icons.
 - Tailwind CSS utilities for the existing page styling.
@@ -370,18 +371,18 @@ Request fields:
 The handler:
 - Requires a signed-in session.
 - Confirms the user is the campaign host or owns a character assigned to it.
-- Requires HF_TOKEN and HF_MODEL for narration, plus GEMINI_API_KEY for retrieval
-	embeddings and fact persistence.
+- Requires GEMINI_API_KEY for narration, session generation, retrieval embeddings,
+	and fact persistence.
 - Loads the campaign's characters, continuity ledger, and complete persisted
 	transcript. The complete transcript remains authoritative in PostgreSQL; when a
 	ledger exists, the model receives the ledger plus the latest 24 turns to keep
 	latency and prompt size bounded.
-- Normalizes stored transcript records into Hugging Face user/assistant turns and
+- Normalizes stored transcript records into Gemini user/model turns and
 	preserves authoritative local action-roll messages.
 - Builds a system instruction with effective stats, equipped gear, inventory,
 	and currency for every party character.
-- Streams chat completions from https://router.huggingface.co/v1/chat/completions
-  using the configured HF_MODEL and server-side HF_TOKEN.
+- Streams Gemini chat generation with GEMINI_MODEL and falls back to
+	GEMINI_FALLBACK_MODEL on quota errors before output begins.
 - Parses a validated loot-json block and removes it from the visible narrative.
 - Parses the mandatory Character Status footer into structured State, STR, DEX,
 	END, TAL, and Inventory fields, then strips it from saved/displayed prose.
@@ -515,7 +516,7 @@ result but does not determine or reroll the local arithmetic.
 /api/artwork/portrait     Authenticated character portrait generation
 /api/artwork/campaign/[campaignId] Authenticated persisted campaign background
 /api/artwork/item/[itemId] Authenticated persisted inventory item icon
-/api/chat                Authenticated Hugging Face chat POST handler
+/api/chat                Authenticated Gemini chat POST handler
 /api/combat              Authenticated encounter start and end-turn handler
 /api/session/initialize  Authenticated opening/recap POST handler
 /characters              Authenticated character list with owned delete action
@@ -529,18 +530,19 @@ result but does not determine or reroll the local arithmetic.
 13. CURRENT LIMITATIONS
 -----------------------
 Runtime prerequisites and limitations:
-- HF_TOKEN and HF_MODEL must be configured for player-facing chat. GEMINI_API_KEY
-  is still required for retrieval, session initialization, and artwork.
+- GEMINI_API_KEY is required for player-facing text generation, embeddings,
+	session initialization, and artwork.
 - AI artwork needs an image-generation model available to the API key. Images
 	are currently stored as base64 data URLs in PostgreSQL for this experiment; a
 	dedicated object store is needed before scaling production use.
 - Gemini image quota is model-specific and separate from text-token quota. A
 	zero free-tier image quota is returned to the user as an actionable HTTP 429
 	with billing/model-rate-limit guidance rather than raw provider JSON.
-- Gemini text quota errors in the remaining Gemini-backed flows return a concise
-	per-minute quota message instead of raw provider JSON. Session opening/recap generation is serialized per
-	campaign, cached continuity summaries avoid repeat recap calls, and chat does
-	not immediately retry provider 429 responses.
+- Gemini text generation uses GEMINI_MODEL (default gemini-3.5-flash-lite) and
+	GEMINI_FALLBACK_MODEL (default gemini-3.1-flash-lite). A quota error before
+	output switches to the fallback; if both models are rate-limited, the user
+	receives a concise quota message. Embedding calls have separate quotas; RAG
+	retrieval degrades to lexical-only ranking when semantic embedding fails.
 - The waiting-room roster does not refresh live; players need to reload the page
 	after others join.
 - On first campaign initialization, characters with empty inventories receive
@@ -564,11 +566,11 @@ Required local configuration:
 - DATABASE_URL, pooled Neon PostgreSQL URL for application requests.
 - DATABASE_URL_UNPOOLED, direct Neon PostgreSQL URL for Prisma migrations.
 - NEON_BRANCH, the active local branch name (app-migration-dev).
-- HF_TOKEN and HF_MODEL, required for player-facing campaign chat.
-- GEMINI_API_KEY, still required for Gemini retrieval, session initialization,
-  and artwork.
+- GEMINI_API_KEY, required for player-facing text generation, retrieval, session
+	initialization, and artwork.
 - GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, required to enable Google sign-in.
-- GEMINI_MODEL is optional and defaults in code to gemini-3.5-flash-lite.
+- GEMINI_MODEL is optional and defaults to gemini-3.5-flash-lite.
+- GEMINI_FALLBACK_MODEL is optional and defaults to gemini-3.1-flash-lite.
 - GEMINI_IMAGE_MODEL is optional and defaults in code to gemini-2.5-flash-image.
 - NEXTAUTH_URL and NEXTAUTH_SECRET should be configured for the local Auth.js
 	setup; do not put production credentials in source control.
@@ -582,8 +584,8 @@ changes. A development-only stable NEXTAUTH_SECRET keeps JWT session cookies
 consistent across server restarts; that placeholder secret is not suitable for
 production.
 
-The .env.example contains placeholders only. Add Hugging Face and Gemini
-credentials to the ignored local .env file; never commit them.
+The .env.example contains placeholders only. Add Google and Gemini credentials
+to the ignored local .env file; never commit them.
 
 The local development command is:
 
@@ -610,5 +612,6 @@ The root neon.ts uses the default Neon configuration. The `neon` and
 `neon-postgres` skills are installed under .agents/skills. Local .env points at
 the pooled and direct URLs for app-migration-dev/minecraft_mod. The Neon MCP
 server is configured in the user-level Copilot and VS Code MCP settings.
-Vercel integration, production migration, and live Hugging Face requests remain
-pending configuration and verification.
+Vercel deployment is live and uses the imported database on app-migration-dev.
+Migrating the default Neon production branch remains pending. Hugging Face is
+not used for current gameplay text generation.
