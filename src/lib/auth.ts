@@ -1,74 +1,78 @@
 /**
- * Auth.js configuration for development credentials and Prisma-backed users.
- * The credentials provider is intentionally development-only and accepts a
- * username so the rest of the product can be exercised before real auth exists.
+ * Auth.js configuration for Google OAuth and Prisma-backed users.
+ * Username-only credentials are available only in local development.
  */
 import type { NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
+import GoogleProvider from "next-auth/providers/google";
 import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/prisma";
+
+const providers: NextAuthOptions["providers"] = [];
+const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+
+if (googleClientId && googleClientSecret) {
+	providers.push(GoogleProvider({ clientId: googleClientId, clientSecret: googleClientSecret }));
+}
+
+if (process.env.NODE_ENV === "development") {
+	providers.push(CredentialsProvider({
+		name: "Development Credentials",
+		credentials: {
+			username: {
+				label: "Username",
+				type: "text",
+			},
+		},
+		/**
+		 * Finds or creates a local development user represented by the submitted username.
+		 * @param credentials Provider credentials supplied by Auth.js.
+		 * @returns A session user object, or null when the username is invalid.
+		 * @sideEffects Creates a User row when the username is new.
+		 */
+		async authorize(credentials) {
+			const username = credentials?.username;
+
+			if (typeof username !== "string" || username.trim().length === 0) {
+				return null;
+			}
+
+			const normalizedUsername = username.trim();
+			const existingUser = await prisma.user.findUnique({
+				where: { username: normalizedUsername },
+			});
+
+			if (existingUser) {
+				return {
+					id: existingUser.id,
+					name: existingUser.name ?? existingUser.username,
+					email: existingUser.email,
+				};
+			}
+
+			const user = await prisma.user.create({
+				data: {
+					username: normalizedUsername,
+					name: normalizedUsername,
+				},
+			});
+
+			return {
+				id: user.id,
+				name: user.name,
+				email: user.email,
+			};
+		},
+	}));
+}
 
 export const authOptions: NextAuthOptions = {
   adapter: PrismaAdapter(prisma),
   session: {
     strategy: "jwt",
   },
-  providers: [
-    CredentialsProvider({
-      name: "Development Credentials",
-      credentials: {
-        username: {
-          label: "Username",
-          type: "text",
-        },
-      },
-      /**
-       * Finds or creates the development user represented by the submitted username.
-       * @param credentials Provider credentials supplied by Auth.js.
-       * @returns A session user object, or null when the username is invalid.
-       * @sideEffects Creates a User row when the username is new.
-       */
-      async authorize(credentials) {
-        const username = credentials?.username;
-
-        if (typeof username !== "string" || username.trim().length === 0) {
-          return null;
-        }
-
-          /**
-           * Copies the durable database user ID into the JWT for later requests.
-           * @param token Auth.js token being issued or refreshed.
-           * @param user Authenticated user present during initial sign-in.
-           * @returns The token containing the user ID when available.
-           */
-        const normalizedUsername = username.trim();
-        const existingUser = await prisma.user.findUnique({
-          where: { username: normalizedUsername },
-        });
-
-        if (existingUser) {
-          return {
-            id: existingUser.id,
-            name: existingUser.name ?? existingUser.username,
-            email: existingUser.email,
-          };
-        }
-
-        const user = await prisma.user.create({
-          data: {
-            username: normalizedUsername,
-            name: normalizedUsername,
-          },
-        });
-
-        return {
-          id: user.id,
-          name: user.name,
-          email: user.email,
-        };
-      },
-    }),
-  ],
+  providers,
   callbacks: {
     async jwt({ token, user }) {
       if (user) {

@@ -11,17 +11,18 @@ const mocks = vi.hoisted(() => ({
 	retrieveRelevantHistory: vi.fn(),
 	retrieveRelevantFacts: vi.fn(),
 	evaluateDynamicEvent: vi.fn(),
-	generateContentStream: vi.fn(),
+	createHuggingFaceChatStream: vi.fn(),
 }));
 
 vi.mock("next-auth", () => ({
 	getServerSession: async () => ({ user: { id: "HOST" } }),
 }));
 
-vi.mock("@google/genai", () => ({
-	GoogleGenAI: class {
-		models = { generateContentStream: mocks.generateContentStream };
-	},
+vi.mock("@/lib/ai/huggingface", () => ({
+	createHuggingFaceChatStream: mocks.createHuggingFaceChatStream,
+	isHuggingFaceRateLimitError: (error: unknown) => error instanceof Error && error.message.includes("429"),
+	shouldRetryHuggingFaceError: () => true,
+	classifyHuggingFaceError: () => ({ message: "The Dungeon Master is temporarily unavailable.", status: 502 }),
 }));
 
 vi.mock("@/lib/auth", () => ({ authOptions: {} }));
@@ -63,7 +64,9 @@ const transactionClient = {
 describe("Campaign chat narrative integration", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		vi.stubEnv("GEMINI_API_KEY", "test-key");
+		vi.stubEnv("GEMINI_API_KEY", "test-gemini-key");
+		vi.stubEnv("HF_TOKEN", "test-hf-token");
+		vi.stubEnv("HF_MODEL", "test-hf-model");
 		const campaign = {
 			id: "CAMPAIGN_A",
 			hostId: "HOST",
@@ -135,10 +138,10 @@ describe("Campaign chat narrative integration", () => {
 		mocks.transaction.mockImplementation(
 			async (operation: (client: typeof transactionClient) => Promise<unknown>) => operation(transactionClient),
 		);
-		async function* responseChunks(): AsyncGenerator<{ text: string }> {
-			yield { text: "A bell rings beneath the harbor." };
+		async function* responseChunks(): AsyncGenerator<string> {
+			yield "A bell rings beneath the harbor.";
 		}
-		mocks.generateContentStream.mockResolvedValue(responseChunks());
+		mocks.createHuggingFaceChatStream.mockResolvedValue(responseChunks());
 	});
 
 	it("forwards party level and retrieved facts, then includes the event cue for a system turn", async () => {
@@ -157,27 +160,27 @@ describe("Campaign chat narrative integration", () => {
 			expect.objectContaining({ entities: expect.arrayContaining(["Mira", "masked navigator"]) }),
 			expect.objectContaining({ level: 4, activeFactIds: ["FACT_RAG"] }),
 		);
-		expect(mocks.generateContentStream).toHaveBeenCalledTimes(1);
-		expect(mocks.generateContentStream.mock.calls[0][0].config.systemInstruction).toContain(
+		expect(mocks.createHuggingFaceChatStream).toHaveBeenCalledTimes(1);
+		expect(mocks.createHuggingFaceChatStream.mock.calls[0][0].model).toBe("test-hf-model");
+		expect(mocks.createHuggingFaceChatStream.mock.calls[0][0].messages[0].role).toBe("system");
+		expect(mocks.createHuggingFaceChatStream.mock.calls[0][0].messages[0].content).toContain(
 			"A bell rings from beneath the harbor.",
 		);
 		expect(mocks.retrieveRelevantFacts).toHaveBeenCalledTimes(1);
-		expect(mocks.generateContentStream.mock.calls[0][0].config.systemInstruction).toContain("## Retrieved Context");
-		expect(mocks.generateContentStream.mock.calls[0][0].config.systemInstruction).toContain(
+		expect(mocks.createHuggingFaceChatStream.mock.calls[0][0].messages[0].content).toContain("## Retrieved Context");
+		expect(mocks.createHuggingFaceChatStream.mock.calls[0][0].messages[0].content).toContain(
 			"NPC Lirael: I'm glad you slept well.",
 		);
-		expect(mocks.generateContentStream.mock.calls[0][0].config.systemInstruction).toContain(
+		expect(mocks.createHuggingFaceChatStream.mock.calls[0][0].messages[0].content).toContain(
 			"Mira met a masked navigator.",
 		);
 	});
 
 	it("persists named NPC dialogue as a separate speaker message", async () => {
-		async function* responseChunks(): AsyncGenerator<{ text: string }> {
-			yield {
-				text: "The cabin door swings open.\n\n[[NPC_DIALOGUE: Captain Vela]]Hold your fire![[/NPC_DIALOGUE]]\n\nThe crew lowers their weapons.",
-			};
+		async function* responseChunks(): AsyncGenerator<string> {
+			yield "The cabin door swings open.\n\n[[NPC_DIALOGUE: Captain Vela]]Hold your fire![[/NPC_DIALOGUE]]\n\nThe crew lowers their weapons.";
 		}
-		mocks.generateContentStream.mockResolvedValue(responseChunks());
+		mocks.createHuggingFaceChatStream.mockResolvedValue(responseChunks());
 		const request = new Request("http://localhost/api/chat", {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -203,12 +206,10 @@ describe("Campaign chat narrative integration", () => {
 	});
 
 	it("resolves a first-person speaker label to the prior NPC and folds You echoes into narration", async () => {
-		async function* responseChunks(): AsyncGenerator<{ text: string }> {
-			yield {
-				text: "She walks back to the bed.\n\n[[NPC_DIALOGUE: I'll]]I'm glad you slept well, Rin.[[/NPC_DIALOGUE]]\n\nYou say, [[NPC_DIALOGUE: You]]I slept great![[/NPC_DIALOGUE]]",
-			};
+		async function* responseChunks(): AsyncGenerator<string> {
+			yield "She walks back to the bed.\n\n[[NPC_DIALOGUE: I'll]]I'm glad you slept well, Rin.[[/NPC_DIALOGUE]]\n\nYou say, [[NPC_DIALOGUE: You]]I slept great![[/NPC_DIALOGUE]]";
 		}
-		mocks.generateContentStream.mockResolvedValue(responseChunks());
+		mocks.createHuggingFaceChatStream.mockResolvedValue(responseChunks());
 		const request = new Request("http://localhost/api/chat", {
 			method: "POST",
 			headers: { "content-type": "application/json" },

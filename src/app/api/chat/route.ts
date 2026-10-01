@@ -1,6 +1,5 @@
-/** Authenticated, campaign-scoped Gemini text chat endpoint. */
+/** Authenticated, campaign-scoped Hugging Face chat endpoint with Gemini-backed retrieval. */
 import { getServerSession } from "next-auth";
-import { GoogleGenAI } from "@google/genai";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
@@ -13,7 +12,13 @@ import { normalizeStoredTranscriptMessages, parseTranscriptSegments } from "@/li
 import { embedCampaignFacts, persistCampaignFacts } from "@/lib/ai/persistFacts";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
-import { classifyGeminiError, isGeminiRateLimitError } from "@/lib/ai/providerErrors";
+import {
+	classifyHuggingFaceError,
+	createHuggingFaceChatStream,
+	isHuggingFaceRateLimitError,
+	shouldRetryHuggingFaceError,
+	type HuggingFaceChatMessage,
+} from "@/lib/ai/huggingface";
 import type { EncounterState } from "@/lib/engine/rules";
 import { prisma } from "@/lib/prisma";
 import { getDirector } from "@/lib/narrative/server/container";
@@ -22,11 +27,6 @@ type ChatRequest = {
 	campaignId?: unknown;
 	message?: unknown;
 	role?: unknown;
-};
-
-type GeminiTextTurn = {
-	role: "user" | "model";
-	parts: Array<{ text: string }>;
 };
 
 const streamMarkers = ["```loot-json", "```campaign-memory", "**Character Status**", "---\n**Character Status**", "---\r\n**Character Status**", "[[NPC_DIALOGUE:", "[NPC Dialogue:"];
@@ -51,8 +51,8 @@ function extractPlayerThoughts(message: string): string[] {
 /**
  * Returns the narrative prefix that is safe to send before the final structured
  * loot block or Character Status footer can be identified.
- * @param text Complete Gemini text received so far.
- * @param final Whether Gemini has finished and the complete text is available.
+ * @param text Complete model text received so far.
+ * @param final Whether the model has finished and the complete text is available.
  * @returns Safe character count for the streamed narrative prefix.
  */
 function getStreamableLength(text: string, final: boolean): number {
@@ -84,16 +84,16 @@ function writeSseEvent(controller: ReadableStreamDefaultController<Uint8Array>, 
 }
 
 /**
- * Normalizes persisted transcript messages to Gemini's user/model turn sequence.
+ * Normalizes persisted transcript messages to Hugging Face's user/assistant sequence.
  * @param messages Campaign history ordered oldest first.
  * @returns Validated role turns with adjacent same-role entries combined.
  */
-function buildGeminiHistory(
+function buildChatHistory(
 	messages: Array<{ role: string; content: string; speakerName?: string | null }>,
-): GeminiTextTurn[] {
-	const turns: GeminiTextTurn[] = [];
+): Array<Pick<HuggingFaceChatMessage, "role" | "content">> {
+	const turns: Array<Pick<HuggingFaceChatMessage, "role" | "content">> = [];
 	for (const entry of messages) {
-		const role = entry.role === "ai" || entry.role === "npc" ? "model" : "user";
+		const role = entry.role === "ai" || entry.role === "npc" ? "assistant" : "user";
 		const text = entry.role === "system"
 			? `[Authoritative System Action]\n${entry.content}`
 			: entry.role === "npc" && entry.speakerName
@@ -101,16 +101,16 @@ function buildGeminiHistory(
 				: entry.content;
 		const previous = turns.at(-1);
 		if (previous?.role === role) {
-			previous.parts[0].text += `\n\n${text}`;
+			previous.content += `\n\n${text}`;
 		} else {
-			turns.push({ role, parts: [{ text }] });
+			turns.push({ role, content: text });
 		}
 	}
 
-	if (turns[0]?.role === "model") {
+	if (turns[0]?.role === "assistant") {
 		turns.unshift({
 			role: "user",
-			parts: [{ text: "Continue this existing campaign conversation using the transcript that follows." }],
+			content: "Continue this existing campaign conversation using the transcript that follows.",
 		});
 	}
 	return turns;
@@ -190,7 +190,7 @@ async function runNarrativeDirectorTurn(
  * Generates and stores one Dungeon Master response to a player or system action.
  * @param request JSON containing campaignId, message, and optional role.
  * @returns The generated response or an HTTP error.
- * @sideEffects Calls Gemini and persists both sides of the conversation.
+ * @sideEffects Calls Hugging Face for narration, uses Gemini for retrieval embeddings, and persists the turn.
  */
 export async function POST(request: Request): Promise<NextResponse> {
 	const session = await getServerSession(authOptions);
@@ -215,8 +215,13 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "Message text is required." }, { status: 400 });
 	}
 
+	const huggingFaceToken = process.env.HF_TOKEN?.trim();
+	const huggingFaceModel = process.env.HF_MODEL?.trim();
+	if (!huggingFaceToken || !huggingFaceModel) {
+		return NextResponse.json({ error: "HF_TOKEN and HF_MODEL are required for campaign chat." }, { status: 500 });
+	}
 	if (!process.env.GEMINI_API_KEY) {
-		return NextResponse.json({ error: "GEMINI_API_KEY is not configured." }, { status: 500 });
+		return NextResponse.json({ error: "GEMINI_API_KEY is required for campaign retrieval and fact embeddings." }, { status: 500 });
 	}
 
 	const campaign = await prisma.campaign.findFirst({
@@ -270,7 +275,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "Another Dungeon Master response is already being generated for this campaign." }, { status: 409 });
 	}
 
-	// The database transcript remains complete; once a ledger exists, only recent turns plus that ledger enter Gemini.
+	// The database transcript remains complete; once a ledger exists, only recent turns plus that ledger enter the chat model.
 	const normalizedMessages = normalizeStoredTranscriptMessages(
 		campaign.messages.map((entry) => ({
 			id: entry.id,
@@ -282,7 +287,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 		campaign.characters.map((character) => character.name),
 	);
 	const contextMessages = campaign.memorySummary ? normalizedMessages.slice(-24) : normalizedMessages;
-	const historicalTurns = buildGeminiHistory(contextMessages);
+	const historicalTurns = buildChatHistory(contextMessages);
 	// Older messages the windowed context above already dropped are still searchable through RAG.
 	const olderMessages = campaign.memorySummary ? normalizedMessages.slice(0, -24) : [];
 	const retrievableFacts: RetrievableFact[] = campaign.facts.map((fact) => ({
@@ -348,12 +353,18 @@ export async function POST(request: Request): Promise<NextResponse> {
 	const systemInstruction = messageRole === "system"
 		? `${systemPrompt}\n\nAUTHORITATIVE SYSTEM ACTION TO RESOLVE:\n${playerMessage}${narrativeEventInstruction}`
 		: `${systemPrompt}${dialogueRequirement}${narrativeEventInstruction}`;
-	const contents: GeminiTextTurn[] = [
+	const latestUserMessage = messageRole === "system"
+		? "Resolve the authoritative system action provided in the system instruction."
+		: playerMessage;
+	const lastHistoricalTurn = historicalTurns.at(-1);
+	if (lastHistoricalTurn?.role === "user") {
+		lastHistoricalTurn.content += `\n\n${latestUserMessage}`;
+	} else {
+		historicalTurns.push({ role: "user", content: latestUserMessage });
+	}
+	const chatMessages: HuggingFaceChatMessage[] = [
+		{ role: "system", content: systemInstruction },
 		...historicalTurns,
-		{
-			role: "user",
-			parts: [{ text: messageRole === "system" ? "Resolve the authoritative system action provided in the system instruction." : playerMessage }],
-		},
 	];
 
 	const encoder = new TextEncoder();
@@ -363,40 +374,50 @@ export async function POST(request: Request): Promise<NextResponse> {
 			let emittedLength = 0;
 			const requestStartedAt = Date.now();
 			try {
-				// Open the SSE response before awaiting Gemini so a provider delay never looks like a frozen browser.
+				// Open the SSE response before awaiting Hugging Face so a provider delay never looks like a frozen browser.
 				writeSseEvent(controller, encoder, "status", { message: "The Dungeon Master is preparing a response..." });
-				const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-				let responseStream: Awaited<ReturnType<GoogleGenAI["models"]["generateContentStream"]>>;
+				let responseStream: AsyncGenerator<string, void, unknown> | undefined;
 				let lastProviderError: unknown;
 				for (let attempt = 1; attempt <= 2; attempt += 1) {
+					const controller = new AbortController();
+					let timeoutId: ReturnType<typeof setTimeout> | undefined;
 					try {
-						const providerStream = gemini.models.generateContentStream({
-							model: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
-							contents,
-							config: { systemInstruction },
+						const providerStream = createHuggingFaceChatStream({
+							token: huggingFaceToken,
+							model: huggingFaceModel,
+							messages: chatMessages,
+							signal: controller.signal,
 						});
 						responseStream = await Promise.race([
 							providerStream,
-							new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Gemini did not start responding within 60 seconds.")), providerTimeoutMs)),
+							new Promise<never>((_, reject) => {
+								timeoutId = setTimeout(() => {
+									controller.abort();
+									reject(new Error("Hugging Face did not start responding within 60 seconds."));
+								}, providerTimeoutMs);
+							}),
 						]);
 						lastProviderError = undefined;
 						break;
 					} catch (error) {
 						lastProviderError = error;
-						if (isGeminiRateLimitError(error)) {
+						if (isHuggingFaceRateLimitError(error) || !shouldRetryHuggingFaceError(error)) {
 							break;
 						}
 						if (attempt < 2) {
 							await new Promise((resolve) => setTimeout(resolve, 400));
 						}
+					} finally {
+						if (timeoutId) {
+							clearTimeout(timeoutId);
+						}
 					}
 				}
-				if (!responseStream!) {
-					throw lastProviderError instanceof Error ? lastProviderError : new Error("Gemini did not start responding.");
+				if (!responseStream) {
+					throw lastProviderError instanceof Error ? lastProviderError : new Error("Hugging Face did not start responding.");
 				}
-				console.info("Gemini stream started", { campaignId: campaign.id, requestId, timeToStreamMs: Date.now() - requestStartedAt });
-				for await (const chunk of responseStream) {
-					const chunkText = chunk.text ?? "";
+				console.info("Hugging Face stream started", { campaignId: campaign.id, requestId, model: huggingFaceModel, timeToStreamMs: Date.now() - requestStartedAt });
+				for await (const chunkText of responseStream) {
 					if (!chunkText) {
 						continue;
 					}
@@ -419,7 +440,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 				if (!text) {
 					throw new Error("The Dungeon Master returned an empty response.");
 				}
-				// Embed before the write transaction; Gemini I/O must never happen inside the atomic commit below.
+				// Embed before the write transaction; provider I/O must never happen inside the atomic commit below.
 				const embeddedFacts = await embedCampaignFacts(factLedgerResult.newFacts, process.env.GEMINI_API_KEY);
 				const spokenDialogue = extractPlayerDialogue(playerMessage);
 				if (messageRole === "user" && spokenDialogue.some((dialogue) => !text.includes(dialogue))) {
@@ -503,12 +524,12 @@ export async function POST(request: Request): Promise<NextResponse> {
 					requestId,
 				});
 				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });
-				console.info("Gemini turn persisted", { campaignId: campaign.id, requestId, totalMs: Date.now() - requestStartedAt });
+				console.info("Hugging Face turn persisted", { campaignId: campaign.id, requestId, totalMs: Date.now() - requestStartedAt });
 				controller.close();
 			} catch (error) {
-				console.error("Gemini content stream failed:", error);
+				console.error("Hugging Face content stream failed:", error);
 				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });
-				const failure = classifyGeminiError(error);
+				const failure = classifyHuggingFaceError(error);
 				writeSseEvent(controller, encoder, "error", {
 					error: failure.message,
 				});

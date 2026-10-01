@@ -28,7 +28,7 @@ export default async function ActiveCampaignsPage() {
       ],
     },
     include: {
-      host: { select: { username: true } },
+      host: { select: { name: true, username: true } },
       characters: true,
       messages: { orderBy: { timestamp: "desc" }, take: 1 },
     },
@@ -58,7 +58,7 @@ export default async function ActiveCampaignsPage() {
                 return (
                   <CampaignCardArtwork key={campaign.id} campaignId={campaign.id} initialImage={campaign.backgroundDataUrl}>
                     <div className="flex items-start justify-between gap-4">
-                      <div><h3 className="font-semibold text-white">{campaign.name}</h3><p className="mt-1 text-sm text-slate-400">Host: {campaign.host?.username ?? "Unknown"}</p></div>
+                      <div><h3 className="font-semibold text-white">{campaign.name}</h3><p className="mt-1 text-sm text-slate-400">Host: {campaign.host?.name ?? campaign.host?.username ?? "Unknown"}</p></div>
                       <span className="shrink-0 text-sm font-semibold text-amber-300">{campaign.characters.length} / 6</span>
                     </div>
                     <div className="mt-5 flex flex-wrap gap-3">
