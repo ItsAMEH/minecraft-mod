@@ -192,6 +192,10 @@ describe("Campaign chat narrative integration", () => {
 
 		expect(response.status).toBe(200);
 		expect(mocks.unpooledTransaction).toHaveBeenCalledTimes(1);
+		expect(mocks.unpooledTransaction).toHaveBeenCalledWith(expect.any(Function), {
+			maxWait: 10_000,
+			timeout: 20_000,
+		});
 		expect(mocks.pooledTransaction).not.toHaveBeenCalled();
 		expect(transactionClient.message.create).toHaveBeenCalledTimes(4);
 		expect(transactionClient.message.create).toHaveBeenNthCalledWith(

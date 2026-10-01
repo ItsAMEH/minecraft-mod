@@ -468,6 +468,9 @@ export async function POST(request: Request): Promise<NextResponse> {
 							},
 						})
 						: null;
+				}, {
+					maxWait: 10_000,
+					timeout: 20_000,
 				});
 
 				if (text.length > emittedLength) {

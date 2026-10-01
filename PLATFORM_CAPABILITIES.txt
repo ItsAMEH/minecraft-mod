@@ -22,8 +22,10 @@ Vercel's Git integration. The build is Ready; authenticated campaign creation
 still needs an end-to-end user check. Session initialization's atomic opening/
 starter-item transaction and chat turn persistence use the direct
 DATABASE_URL_UNPOOLED connection, with a 10-second connection wait and
-20-second execution timeout. Production logs showed transaction state being
-lost through the pooler during sequential Item upserts and message persistence.
+20-second execution timeout. This keeps chat's final character read inside the
+interactive transaction's configured window instead of Prisma's 5-second
+default. Production logs showed pooled transaction state being lost during
+sequential Item upserts and message persistence.
 Player-facing chat and session initialization now use Gemini text generation,
 with gemini-3.5-flash-lite primary and gemini-3.1-flash-lite fallback on quota
 errors before output. Gemini embeddings and artwork remain separate API calls.
