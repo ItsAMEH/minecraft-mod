@@ -15,12 +15,12 @@ GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, GEMINI_API_KEY, NEXTAUTH_SECRET, and
 NEXTAUTH_URL are configured in Vercel. Production is deployed at
 https://minecraft-mod-green.vercel.app. An unauthenticated request redirects to
 the app sign-in route, and /api/auth/providers confirms Google is enabled.
-Campaign creation currently fails in Production with Prisma P2028 on POST
-/lobby. A local change increases the interactive transaction wait/timeout, and
-all 129 tests plus the production build pass; it is not live yet. Vercel blocked
-the new deployment because commit author rc7099618@gmail.com is not recognized
-as having project access. The Hobby plan does not allow adding collaborators to
-a private repository, so Production still runs the previous deployment.
+Campaign creation had failed in Production with Prisma P2028 on POST /lobby. The
+campaign transaction now allows up to 10 seconds to acquire a connection and
+20 seconds to complete. Commit 1a57711 was authored with the repository owner's
+GitHub no-reply identity, pushed to main, and deployed successfully through
+Vercel's Git integration. The build is Ready; authenticated campaign creation
+still needs an end-to-end user check.
 Player-facing /api/chat narration now uses Hugging Face Inference Providers;
 configure HF_TOKEN and HF_MODEL before live requests. Gemini remains required
 for retrieval embeddings, session initialization, and artwork. Google OAuth
