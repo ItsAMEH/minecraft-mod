@@ -20,9 +20,10 @@ campaign transaction now allows up to 10 seconds to acquire a connection and
 GitHub no-reply identity, pushed to main, and deployed successfully through
 Vercel's Git integration. The build is Ready; authenticated campaign creation
 still needs an end-to-end user check. Session initialization's atomic opening
-and starter-item transaction now also allows 10 seconds to acquire a connection
-and 20 seconds to complete; Production logs showed sequential Item upserts
-exceeded Prisma's 5-second default timeout.
+and starter-item transaction uses the direct DATABASE_URL_UNPOOLED connection,
+with a 10-second connection wait and 20-second execution timeout. Production
+logs showed sequential Item upserts lost their transaction through the pooled
+connection after the original 5-second timeout was raised.
 Player-facing chat and session initialization now use Gemini text generation,
 with gemini-3.5-flash-lite primary and gemini-3.1-flash-lite fallback on quota
 errors before output. Gemini embeddings and artwork remain separate API calls.

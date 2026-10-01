@@ -12,7 +12,7 @@ import { buildSystemPrompt } from "@/lib/ai/prompts";
 import { extractCharacterStatOverrides } from "@/lib/ai/characterOverrides";
 import { generateGeminiContentWithFallback } from "@/lib/ai/gemini";
 import { classifyGeminiError } from "@/lib/ai/providerErrors";
-import { prisma } from "@/lib/prisma";
+import { prisma, prismaUnpooled } from "@/lib/prisma";
 
 type InitializeRequest = { campaignId?: unknown };
 
@@ -203,7 +203,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 			});
 			const characterStatus = parseCharacterStatusFooter(openingLoot.narrative);
 			const text = stripConditionMetadata(stripCharacterStatusFooter(openingLoot.narrative));
-			const updatedCharacter = await prisma.$transaction(async (transaction) => {
+			const updatedCharacter = await prismaUnpooled.$transaction(async (transaction) => {
 				await transaction.message.create({ data: { role: "ai", content: text, campaign_id: campaign.id } });
 				if (memoryResult.summary) {
 					await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: memoryResult.summary, memoryUpdatedAt: new Date() } });
