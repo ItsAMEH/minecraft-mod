@@ -1,6 +1,6 @@
 /**
- * Auth.js configuration for Google OAuth and Prisma-backed users.
- * Username-only credentials are available only in local development.
+ * Auth.js configuration for Google OAuth and username-based Prisma accounts.
+ * Username-only sign-in does not verify identity; users can claim an existing username.
  */
 import type { NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
@@ -16,9 +16,8 @@ if (googleClientId && googleClientSecret) {
 	providers.push(GoogleProvider({ clientId: googleClientId, clientSecret: googleClientSecret }));
 }
 
-if (process.env.NODE_ENV === "development") {
 	providers.push(CredentialsProvider({
-		name: "Development Credentials",
+		name: "Username",
 		credentials: {
 			username: {
 				label: "Username",
@@ -26,7 +25,7 @@ if (process.env.NODE_ENV === "development") {
 			},
 		},
 		/**
-		 * Finds or creates a local development user represented by the submitted username.
+		 * Finds or creates a user represented by the submitted username.
 		 * @param credentials Provider credentials supplied by Auth.js.
 		 * @returns A session user object, or null when the username is invalid.
 		 * @sideEffects Creates a User row when the username is new.
@@ -65,7 +64,6 @@ if (process.env.NODE_ENV === "development") {
 			};
 		},
 	}));
-}
 
 export const authOptions: NextAuthOptions = {
   adapter: PrismaAdapter(prisma),

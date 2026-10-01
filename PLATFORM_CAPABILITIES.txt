@@ -110,8 +110,8 @@ The project uses:
 - TypeScript with strict checking and the @/* alias to src/*.
 - Prisma 6 with Neon PostgreSQL for application persistence. The local SQLite
 	source database remains preserved at prisma/dev.db.
-- Auth.js / NextAuth v4 with the Prisma adapter and Google OAuth; username-only
-	credentials remain available only in local development.
+- Auth.js / NextAuth v4 with the Prisma adapter, optional Google OAuth, and
+	username-only sign-in in all environments.
 - The official @google/genai SDK for player-facing campaign chat, session
 	initialization, retrieval embeddings, and image generation.
 - Gemini 3.5 Flash Lite is the primary text model; Gemini 3.1 Flash Lite is used
@@ -200,14 +200,15 @@ Google OAuth is configured through Auth.js and the Prisma adapter:
 	durable User.id as session.user.id.
 - User.username receives a Prisma-generated CUID when the adapter creates a
 	Google user, while existing usernames remain unchanged.
-- The username-only Credentials provider is registered only when NODE_ENV is
-	development; it is not an authentication option in production.
+- The username-only Credentials provider finds or creates a User by the
+	submitted username in all environments. This is convenience access, not
+	identity verification: anyone can sign in as a known username and access that
+	user's campaigns. Use Google sign-in when an account needs verified ownership.
 
 The sign-in endpoint is /api/auth/signin. There is no email/password provider or
-password recovery flow; users authenticate with Google. Existing development
-username accounts are not automatically linked to Google identities, so their
-owned records require a deliberate account-claim/linking flow if they must be
-assigned to a Google account.
+password recovery flow. Google sign-in verifies the Google account; username-only
+sign-in has no credential linking or proof of identity and may reuse an existing
+account when its username is entered.
 
 The shared AccountControls client component displays the signed-in name, a
 sign-out button, and links to the front page, characters, lobby, and active
@@ -562,7 +563,8 @@ Not implemented in the current source:
   `/api/combat` accepts validated monster definitions for the encounter queue.
 - Persistent localized limb-trauma records, HP changes from narrative combat,
 	maps, spells, maintenance actions, and a full combat encounter engine.
-- Production authentication, password security, and account recovery.
+- Password-based authentication and account recovery. Username-only sign-in is
+	available in Production but does not prevent username impersonation.
 
 14. CONFIGURATION AND LOCAL RUNNING
 -----------------------------------

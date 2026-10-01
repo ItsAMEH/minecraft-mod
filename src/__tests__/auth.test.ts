@@ -24,18 +24,18 @@ describe("Auth.js provider configuration", () => {
 		vi.resetModules();
 	});
 
-	it("enables Google and never exposes username-only credentials in production", async () => {
+	it("enables Google and username sign-in in production", async () => {
 		await expect(getProviderIds("production", "google-client", "google-secret"))
-			.resolves.toEqual(["google"]);
+			.resolves.toEqual(["google", "credentials"]);
 	});
 
-	it("keeps the development credentials provider local", async () => {
+	it("keeps username sign-in available in development", async () => {
 		await expect(getProviderIds("development", "google-client", "google-secret"))
 			.resolves.toEqual(["google", "credentials"]);
 	});
 
-	it("does not advertise Google when only one OAuth setting is supplied", async () => {
+	it("keeps username sign-in when Google credentials are incomplete", async () => {
 		await expect(getProviderIds("production", "google-client", ""))
-			.resolves.toEqual([]);
+			.resolves.toEqual(["credentials"]);
 	});
 });
