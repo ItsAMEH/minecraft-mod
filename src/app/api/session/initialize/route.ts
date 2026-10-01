@@ -220,6 +220,9 @@ export async function POST(request: Request): Promise<NextResponse> {
 						include: { inventoryItems: { include: { item: true }, orderBy: { item: { name: "asc" } } }, currency: true },
 					})
 					: null;
+			}, {
+				maxWait: 10_000,
+				timeout: 20_000,
 			});
 
 			return NextResponse.json({
