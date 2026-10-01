@@ -98,6 +98,9 @@ export async function createCampaign(
         }
 
         return newCampaign;
+      }, {
+        maxWait: 10_000,
+        timeout: 20_000,
       });
       break;
     } catch (error) {

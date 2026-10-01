@@ -5,14 +5,26 @@ CURRENT-STATE NOTE
 2026-10-01 deployment update: Prisma now targets Neon PostgreSQL. The isolated
 app-migration-dev branch has a minecraft_mod database with the PostgreSQL
 baseline applied and the local SQLite rows imported. prisma/dev.db remains
-unchanged, the inherited Neon sample database remains separate, and production
-has not been migrated. The SQLite migration history is archived under
-prisma/sqlite-migrations-legacy.
+unchanged and the default Neon production branch remains separate. The SQLite
+migration history is archived under prisma/sqlite-migrations-legacy. The Vercel
+project minecraft-mod is linked to the GitHub repository and its Production
+DATABASE_URL and DATABASE_URL_UNPOOLED target the imported app database; the
+Vercel integration-provisioned Development URLs remain unchanged. Production
+HF_TOKEN and HF_MODEL are configured for openai/gpt-oss-120b:fastest. Production
+GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, GEMINI_API_KEY, NEXTAUTH_SECRET, and
+NEXTAUTH_URL are configured in Vercel. Production is deployed at
+https://minecraft-mod-green.vercel.app. An unauthenticated request redirects to
+the app sign-in route, and /api/auth/providers confirms Google is enabled.
+Campaign creation currently fails in Production with Prisma P2028 on POST
+/lobby. A local change increases the interactive transaction wait/timeout, and
+all 129 tests plus the production build pass; it is not live yet. Vercel blocked
+the new deployment because commit author rc7099618@gmail.com is not recognized
+as having project access. The Hobby plan does not allow adding collaborators to
+a private repository, so Production still runs the previous deployment.
 Player-facing /api/chat narration now uses Hugging Face Inference Providers;
 configure HF_TOKEN and HF_MODEL before live requests. Gemini remains required
-for retrieval embeddings, session initialization, and artwork. Vercel is not yet
-connected. Auth.js Google OAuth is implemented but needs Google credentials in
-the deployment environment before sign-in is available.
+for retrieval embeddings, session initialization, and artwork. Google OAuth
+access is still subject to the consent screen's testing/publishing status.
 
 The RAG system and the standalone Narrative/NarrativeDirector module now run
 in parallel without conflict. The working copy of prisma/schema.prisma had
