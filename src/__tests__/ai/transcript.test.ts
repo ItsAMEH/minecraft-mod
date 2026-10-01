@@ -15,6 +15,18 @@ describe("parseTranscriptSegments", () => {
 		]);
 	});
 
+	it("recovers a later NPC marker when an earlier NPC dialogue marker is unclosed", () => {
+		const segments = parseTranscriptSegments(
+			"[[NPC_DIALOGUE: Hesketh]]From the western frontier, ma'am. He brought a sealed box.\n\nThe room grows quiet.\n\nLirael looks at you. [[NPC_DIALOGUE: Lirael Vaelenn]]Do we see the messenger?[[/NPC_DIALOGUE]]",
+		);
+
+		expect(segments).toEqual([
+			{ role: "npc", speakerName: "Hesketh", content: "From the western frontier, ma'am. He brought a sealed box." },
+			{ role: "ai", content: "The room grows quiet.\n\nLirael looks at you." },
+			{ role: "npc", speakerName: "Lirael Vaelenn", content: "Do we see the messenger?" },
+		]);
+	});
+
 	it("splits clearly attributed named dialogue without requiring a marker", () => {
 		const segments = parseTranscriptSegments('Captain Vela says, "Hold your fire!" The crew lowers their weapons.');
 

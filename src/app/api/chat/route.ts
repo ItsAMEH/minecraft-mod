@@ -16,7 +16,7 @@ import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
 import { classifyGeminiError } from "@/lib/ai/providerErrors";
 import type { EncounterState } from "@/lib/engine/rules";
-import { prisma } from "@/lib/prisma";
+import { prisma, prismaUnpooled } from "@/lib/prisma";
 import { getDirector } from "@/lib/narrative/server/container";
 
 type ChatRequest = {
@@ -427,7 +427,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 				const recipient = campaign.characters.find((character) => character.userId === session.user.id);
 
 				// Persist the complete response only after streaming ends, keeping narrative, loot, and currency atomic.
-				const updatedCharacter = await prisma.$transaction(async (transaction) => {
+				const updatedCharacter = await prismaUnpooled.$transaction(async (transaction) => {
 					await transaction.message.create({
 						data: { role: messageRole, content: playerMessage, timestamp: new Date(turnTimestamp), campaign_id: campaign.id },
 					});

@@ -9,6 +9,7 @@ export type TranscriptSegment = {
 const npcOpenMarker = "[[NPC_DIALOGUE:";
 const npcCloseMarker = "[[/NPC_DIALOGUE]]";
 const npcDialoguePattern = /\[\[NPC_DIALOGUE:\s*([^\]\r\n]+)\]\]([\s\S]*?)\[\[\/NPC_DIALOGUE\]\]/g;
+const npcMarkerTokenPattern = /\[\[NPC_DIALOGUE:\s*[^\]\r\n]+\]\]|\[\[\/NPC_DIALOGUE\]\]/g;
 const readableNpcMarkerPattern = /\[NPC\s+Dialogue:\s*([^\]\r\n]+)\]\s*|^NPC\s+([^:\r\n]+):\s*/gim;
 const dialogueQuotePattern = /"([^"\r\n]+)"|“([^”\r\n]+)”/g;
 const speechVerbs = "says?|said|asks?|asked|replies?|responds?|whispers?|shouts?|calls?|answers?|adds?|continues?|remarks?|murmurs?|rumbles?|rasps?|grunts?|states?|cries?|yells?|mutters?|declares?|echoes?|laughs?|chuckles?|repeats?|repeated";
@@ -41,6 +42,36 @@ function appendNarration(segments: TranscriptSegment[], content: string): void {
 	} else {
 		segments.push({ role: "ai", content: narration });
 	}
+}
+
+/** Closes malformed NPC blocks before a later NPC marker so speakers cannot swallow one another. */
+function recoverInterruptedNpcMarkers(text: string): string {
+	const closingInsertions: number[] = [];
+	let openContentStart: number | null = null;
+
+	for (const match of text.matchAll(npcMarkerTokenPattern)) {
+		const markerStart = match.index ?? 0;
+		if (match[0] === npcCloseMarker) {
+			openContentStart = null;
+			continue;
+		}
+
+		if (openContentStart !== null) {
+			const paragraph = text.slice(openContentStart, markerStart).search(/\r?\n[ \t]*\r?\n/);
+			closingInsertions.push(paragraph < 0 ? markerStart : openContentStart + paragraph);
+		}
+		openContentStart = markerStart + match[0].length;
+	}
+
+	if (openContentStart !== null) {
+		closingInsertions.push(text.length);
+	}
+
+	let recovered = text;
+	for (const insertion of closingInsertions.sort((left, right) => right - left)) {
+		recovered = `${recovered.slice(0, insertion)}${npcCloseMarker}${recovered.slice(insertion)}`;
+	}
+	return recovered;
 }
 
 /** Infers a quoted speaker from nearby attribution while excluding player names. */
@@ -415,7 +446,9 @@ export function parseTranscriptSegments(
 	const segments: TranscriptSegment[] = [];
 	const knownPlayerNames = new Set(playerCharacterNames.map((name) => name.trim().toLocaleLowerCase()));
 	const npcNames = [...new Set(knownNpcNames.map((name) => name.trim()).filter(Boolean))];
-	const sourceText = partial ? text : normalizeReadableNpcMarkers(text, knownPlayerNames, npcNames, initialNpcSpeaker);
+	const sourceText = partial
+		? text
+		: normalizeReadableNpcMarkers(recoverInterruptedNpcMarkers(text), knownPlayerNames, npcNames, initialNpcSpeaker);
 	let cursor = 0;
 	let pendingStart = sourceText.length;
 	let previousNpcSpeaker: string | null = null;

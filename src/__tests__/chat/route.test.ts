@@ -6,7 +6,8 @@ const mocks = vi.hoisted(() => ({
 	findCampaign: vi.fn(),
 	updateCampaignMany: vi.fn(),
 	updateCampaign: vi.fn(),
-	transaction: vi.fn(),
+	pooledTransaction: vi.fn(),
+	unpooledTransaction: vi.fn(),
 	createNarrativeSession: vi.fn(),
 	retrieveRelevantHistory: vi.fn(),
 	retrieveRelevantFacts: vi.fn(),
@@ -32,8 +33,9 @@ vi.mock("@/lib/prisma", () => ({
 			update: mocks.updateCampaign,
 		},
 		narrativeSession: { create: mocks.createNarrativeSession },
-		$transaction: mocks.transaction,
+		$transaction: mocks.pooledTransaction,
 	},
+	prismaUnpooled: { $transaction: mocks.unpooledTransaction },
 }));
 
 vi.mock("@/lib/ai/memoryRetrieval", () => ({
@@ -131,7 +133,10 @@ describe("Campaign chat narrative integration", () => {
 			id: "OMEN",
 			promptFragment: "A bell rings from beneath the harbor.",
 		});
-		mocks.transaction.mockImplementation(
+		mocks.unpooledTransaction.mockImplementation(
+			async (operation: (client: typeof transactionClient) => Promise<unknown>) => operation(transactionClient),
+		);
+		mocks.pooledTransaction.mockImplementation(
 			async (operation: (client: typeof transactionClient) => Promise<unknown>) => operation(transactionClient),
 		);
 		async function* responseChunks() {
@@ -186,6 +191,8 @@ describe("Campaign chat narrative integration", () => {
 		const streamText = await response.text();
 
 		expect(response.status).toBe(200);
+		expect(mocks.unpooledTransaction).toHaveBeenCalledTimes(1);
+		expect(mocks.pooledTransaction).not.toHaveBeenCalled();
 		expect(transactionClient.message.create).toHaveBeenCalledTimes(4);
 		expect(transactionClient.message.create).toHaveBeenNthCalledWith(
 			3,

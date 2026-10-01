@@ -19,11 +19,11 @@ campaign transaction now allows up to 10 seconds to acquire a connection and
 20 seconds to complete. Commit 1a57711 was authored with the repository owner's
 GitHub no-reply identity, pushed to main, and deployed successfully through
 Vercel's Git integration. The build is Ready; authenticated campaign creation
-still needs an end-to-end user check. Session initialization's atomic opening
-and starter-item transaction uses the direct DATABASE_URL_UNPOOLED connection,
-with a 10-second connection wait and 20-second execution timeout. Production
-logs showed sequential Item upserts lost their transaction through the pooled
-connection after the original 5-second timeout was raised.
+still needs an end-to-end user check. Session initialization's atomic opening/
+starter-item transaction and chat turn persistence use the direct
+DATABASE_URL_UNPOOLED connection, with a 10-second connection wait and
+20-second execution timeout. Production logs showed transaction state being
+lost through the pooler during sequential Item upserts and message persistence.
 Player-facing chat and session initialization now use Gemini text generation,
 with gemini-3.5-flash-lite primary and gemini-3.1-flash-lite fallback on quota
 errors before output. Gemini embeddings and artwork remain separate API calls.
@@ -124,7 +124,9 @@ The project uses:
 - React Markdown rendering for Dungeon Master messages, including bold and
 	italic narrative formatting while player-entered text remains literal.
 - Named NPC dialogue is parsed into individual bubbles showing only the character
-	name; the NPC role and RAG/history prefix remain internal and structured.
+	name; malformed unclosed NPC markers are recovered at paragraph or new-speaker
+	boundaries so following speakers remain separate. The NPC role and RAG/history
+	prefix remain internal and structured.
 - Character Status footers are stripped from chat even when the narration model omits the
 	expected horizontal-rule delimiters; parsed status remains in the side panel,
 	which briefly highlights when a new update arrives.
