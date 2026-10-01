@@ -57,6 +57,7 @@ class VersionRepository implements NarrativeRepository {
 				applyStatChanges: async () => undefined,
 				saveTurnResult: async () => undefined,
 				saveEventCooldown: async () => undefined,
+				saveGlobalEventCooldown: async () => undefined,
 			};
 			const operationResult = await operation(writer);
 			this.#version += 1;

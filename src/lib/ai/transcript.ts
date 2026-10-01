@@ -9,12 +9,13 @@ export type TranscriptSegment = {
 const npcOpenMarker = "[[NPC_DIALOGUE:";
 const npcCloseMarker = "[[/NPC_DIALOGUE]]";
 const npcDialoguePattern = /\[\[NPC_DIALOGUE:\s*([^\]\r\n]+)\]\]([\s\S]*?)\[\[\/NPC_DIALOGUE\]\]/g;
-const readableNpcMarkerPattern = /\[NPC\s+Dialogue:\s*([^\]\r\n]+)\]\s*/gi;
+const readableNpcMarkerPattern = /\[NPC\s+Dialogue:\s*([^\]\r\n]+)\]\s*|^NPC\s+([^:\r\n]+):\s*/gim;
 const dialogueQuotePattern = /"([^"\r\n]+)"|“([^”\r\n]+)”/g;
 const speechVerbs = "says?|said|asks?|asked|replies?|responds?|whispers?|shouts?|calls?|answers?|adds?|continues?|remarks?|murmurs?|rumbles?|rasps?|grunts?|states?|cries?|yells?|mutters?|declares?|echoes?|laughs?|chuckles?|repeats?|repeated";
 const actionVerbs = "steps?|moves?|walks?|turns?|leans?|reaches?|raises?|lowers?|looks?|glances?|nods?|smiles?|frowns?|gestures?|points?|approaches?|enters?|sits?|stands?|opens?|places?|gives?";
 const properNamePattern = "[\\p{Lu}][\\p{L}\\p{M}'’.-]*(?:\\s+[\\p{Lu}][\\p{L}\\p{M}'’.-]*){0,2}";
 const describedSpeakerPattern = "(?:the|a)\\s+[\\p{L}\\p{M}'’.-]+(?:\\s+[\\p{L}\\p{M}'’.-]+){0,2}";
+const pronounSpeakerPattern = /^(?:(?:i|you|we|he|she|they)(?:['’](?:m|ll|ve|d|re))?|me|him|her|us|them)$/iu;
 const npcRoleNouns = new Set([
 	"alchemist", "archmage", "baron", "baroness", "bartender", "blacksmith", "captain", "child", "cleric", "commander",
 	"courier", "count", "countess", "dwarf", "duke", "duchess", "elf", "farmer", "general", "guard", "guildmaster",
@@ -74,7 +75,82 @@ export function isValidNpcSpeakerName(name: string): boolean {
 	const firstWord = normalized.split(/\s+/)[0] ?? "";
 	return normalized.length > 2
 		&& !/^(?:you|player|player character)$/i.test(normalized)
+		&& !pronounSpeakerPattern.test(firstWord)
 		&& !nonSpeakerSentenceStarts.has(firstWord);
+}
+
+/** Persisted chat row shape needed for display-time speaker repair. */
+export interface StoredTranscriptMessage {
+	id: string;
+	role: string;
+	content: string;
+	speakerName?: string | null;
+	timestamp: string;
+}
+
+/** Supported roles emitted by transcript normalization for UI and narration consumers. */
+export type NormalizedTranscriptRole = "user" | "ai" | "npc" | "system";
+
+/** Persisted message shape with a validated transcript role. */
+export type NormalizedStoredTranscriptMessage = Omit<StoredTranscriptMessage, "role"> & {
+	role: NormalizedTranscriptRole;
+};
+
+/**
+ * Repairs legacy NPC rows with pronoun labels without mutating stored campaign history.
+ * @param messages Campaign transcript ordered oldest first.
+ * @param playerCharacterNames Names that identify echoed player text.
+ * @returns Defensive transcript copies with invalid NPC labels reassigned or merged into narrator messages.
+ */
+export function normalizeStoredTranscriptMessages(
+	messages: readonly StoredTranscriptMessage[],
+	playerCharacterNames: readonly string[] = [],
+): NormalizedStoredTranscriptMessage[] {
+	const normalized: NormalizedStoredTranscriptMessage[] = [];
+	const knownPlayers = new Set(playerCharacterNames.map((name) => name.trim().toLocaleLowerCase()));
+	let lastKnownNpcSpeaker: string | null = null;
+
+	for (const message of messages) {
+		if (message.role !== "npc") {
+			const role: NormalizedTranscriptRole = message.role === "user"
+				|| message.role === "ai"
+				|| message.role === "system"
+				? message.role
+				: "system";
+			normalized.push({ ...message, role });
+			continue;
+		}
+
+		const speakerName = message.speakerName?.trim() ?? "";
+		const normalizedSpeaker = speakerName.toLocaleLowerCase();
+		const isPlayerEcho = normalizedSpeaker === "you" || knownPlayers.has(normalizedSpeaker);
+		if (isPlayerEcho) {
+			const content = message.content.trim();
+			const previous = normalized.at(-1);
+			if (previous?.role === "ai" && /\bYou say,?\s*$/i.test(previous.content)) {
+				previous.content = `${previous.content.replace(/\bYou say,?\s*$/i, "You say,").trimEnd()} ${content}`.trim();
+			} else if (content) {
+				normalized.push({
+					...message,
+					role: "ai",
+					speakerName: null,
+					content: /^You say,/i.test(content) ? content : `You say, ${content}`,
+				});
+			}
+			continue;
+		}
+
+		if (isValidNpcSpeakerName(speakerName)) {
+			lastKnownNpcSpeaker = speakerName;
+			normalized.push({ ...message, role: "npc", speakerName });
+		} else if (lastKnownNpcSpeaker) {
+			normalized.push({ ...message, role: "npc", speakerName: lastKnownNpcSpeaker });
+		} else {
+			normalized.push({ ...message, role: "ai", speakerName: null });
+		}
+	}
+
+	return normalized;
 }
 
 /** Resolves a marker label unless it resembles narration rather than a character. */
@@ -200,15 +276,19 @@ export function inferAttributedNpcSpeaker(
 		?? findRecentNpcName(before, knownNpcNames, knownPlayers);
 }
 
-/** Removes a synthetic lead-in when the model labels an echoed player action as an NPC. */
-function removePlayerEchoLeadIn(segments: TranscriptSegment[]): void {
-	const previous = segments.at(-1);
-	if (previous?.role !== "ai") {
+/** Appends echoed player speech to the narrator bubble instead of creating a player-speaker bubble. */
+function appendPlayerEcho(segments: TranscriptSegment[], content: string): void {
+	const dialogue = content.trim();
+	if (!dialogue) {
 		return;
 	}
-	previous.content = previous.content.replace(/\s*You say,\s*$/i, "").trim();
-	if (!previous.content) {
-		segments.pop();
+	const echoedSpeech = `You say, ${dialogue}`;
+	const previous = segments.at(-1);
+	if (previous?.role === "ai") {
+		const narration = previous.content.replace(/\s*You say,\s*$/i, "").trimEnd();
+		previous.content = narration ? `${narration} ${echoedSpeech}` : echoedSpeech;
+	} else {
+		appendNarration(segments, echoedSpeech);
 	}
 }
 
@@ -235,6 +315,11 @@ function appendAttributedDialogue(
 		const quoteStart = match.index ?? cursor;
 		const quoteEnd = quoteStart + match[0].length;
 		const afterQuote = text.slice(quoteEnd);
+		if (/\bYou say,\s*$/i.test(text.slice(0, quoteStart))) {
+			appendNarration(segments, text.slice(cursor, quoteEnd));
+			cursor = quoteEnd;
+			continue;
+		}
 		const afterAttributionPattern = new RegExp(`^\\s*,?\\s*(?:${describedSpeakerPattern}|${properNamePattern})\\s+(?:${speechVerbs})\\b`, "iu");
 		const afterAttribution = afterQuote.match(afterAttributionPattern);
 		const speakerName = inferNpcSpeaker(text.slice(0, quoteStart), afterQuote, playerCharacterNames, previousNpcSpeaker, knownNpcNames);
@@ -263,7 +348,12 @@ function appendAttributedDialogue(
  * @param knownNpcNames Established campaign NPC names for speaker resolution.
  * @returns Text normalized for the canonical transcript parser.
  */
-function normalizeReadableNpcMarkers(text: string, playerCharacterNames: Set<string>, knownNpcNames: string[]): string {
+function normalizeReadableNpcMarkers(
+	text: string,
+	playerCharacterNames: Set<string>,
+	knownNpcNames: string[],
+	initialNpcSpeaker: string | null,
+): string {
 	const matches = [...text.matchAll(readableNpcMarkerPattern)];
 	if (matches.length === 0) {
 		return text;
@@ -278,15 +368,19 @@ function normalizeReadableNpcMarkers(text: string, playerCharacterNames: Set<str
 		const nextMarkerStart = matches[index + 1]?.index ?? text.length;
 		const paragraphBreak = text.slice(contentStart, nextMarkerStart).search(/(?:\r?\n){2,}/);
 		const contentEnd = paragraphBreak < 0 ? nextMarkerStart : contentStart + paragraphBreak;
-		const speakerName = match[1].trim();
+		const speakerName = (match[1] ?? match[2]).trim();
 		const speakerContext = text.slice(0, markerStart).replace(readableNpcMarkerPattern, "");
-		const normalizedSpeaker: string = resolveMarkerSpeaker(
-			speakerName,
-			speakerContext,
-			playerCharacterNames,
-			knownNpcNames,
-			previousNpcSpeaker,
-		) ?? speakerName;
+		const isPlayerSpeaker = playerCharacterNames.has(speakerName.toLocaleLowerCase())
+			|| speakerName.toLocaleLowerCase() === "you";
+		const normalizedSpeaker: string = isPlayerSpeaker
+			? speakerName
+			: resolveMarkerSpeaker(
+				speakerName,
+				speakerContext,
+				playerCharacterNames,
+				knownNpcNames,
+				previousNpcSpeaker ?? initialNpcSpeaker,
+			) ?? speakerName;
 
 		normalizedText += text.slice(cursor, markerStart);
 		const content = text.slice(contentStart, contentEnd).trim();
@@ -308,6 +402,7 @@ function normalizeReadableNpcMarkers(text: string, playerCharacterNames: Set<str
  * @param partial Whether an unfinished marker should be withheld until complete.
  * @param playerCharacterNames Known player names, which are not inferred as NPCs.
  * @param knownNpcNames NPC speakers already established in this campaign.
+ * @param initialNpcSpeaker Last established NPC, used only when a model label is not a name.
  * @returns Ordered narrator and NPC speech segments, omitting empty segments.
  */
 export function parseTranscriptSegments(
@@ -315,11 +410,12 @@ export function parseTranscriptSegments(
 	partial = false,
 	playerCharacterNames: string[] = [],
 	knownNpcNames: string[] = [],
+	initialNpcSpeaker: string | null = null,
 ): TranscriptSegment[] {
 	const segments: TranscriptSegment[] = [];
 	const knownPlayerNames = new Set(playerCharacterNames.map((name) => name.trim().toLocaleLowerCase()));
 	const npcNames = [...new Set(knownNpcNames.map((name) => name.trim()).filter(Boolean))];
-	const sourceText = partial ? text : normalizeReadableNpcMarkers(text, knownPlayerNames, npcNames);
+	const sourceText = partial ? text : normalizeReadableNpcMarkers(text, knownPlayerNames, npcNames, initialNpcSpeaker);
 	let cursor = 0;
 	let pendingStart = sourceText.length;
 	let previousNpcSpeaker: string | null = null;
@@ -336,14 +432,25 @@ export function parseTranscriptSegments(
 		const rawSpeakerName = match[1].trim();
 		const content = match[2].trim();
 		const speakerContext = sourceText.slice(0, markerIndex);
-		const rawIsPlayer = knownPlayerNames.has(rawSpeakerName.toLocaleLowerCase());
+		const rawIsPlayer = knownPlayerNames.has(rawSpeakerName.trim().toLocaleLowerCase())
+			|| rawSpeakerName.trim().toLocaleLowerCase() === "you";
 		const playerEchoLeadIn = rawIsPlayer && /\s*You say,\s*$/i.test(speakerContext);
-		const speakerName = resolveMarkerSpeaker(rawSpeakerName, speakerContext, knownPlayerNames, npcNames, previousNpcSpeaker);
-		if (playerEchoLeadIn) {
-			removePlayerEchoLeadIn(segments);
+		if (rawIsPlayer) {
+			if (playerEchoLeadIn) {
+				appendPlayerEcho(segments, content);
+			} else {
+				appendNarration(segments, content);
+			}
 			cursor = markerIndex + match[0].length;
 			continue;
 		}
+		const speakerName = resolveMarkerSpeaker(
+			rawSpeakerName,
+			speakerContext,
+			knownPlayerNames,
+			npcNames,
+			previousNpcSpeaker ?? initialNpcSpeaker,
+		);
 		if (!speakerName) {
 			appendNarration(segments, content);
 			cursor = markerIndex + match[0].length;

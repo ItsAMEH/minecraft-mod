@@ -69,6 +69,14 @@ export class TensionTracker {
 		return this.#nextEligibleAtSeconds;
 	}
 
+	/** Restores the persisted global event refractory deadline, in seconds (s). */
+	restoreGlobalCooldown(readyAtSeconds: number): void {
+		if (!Number.isFinite(readyAtSeconds) || readyAtSeconds < 0) {
+			throw new RangeError("global cooldown readiness must be finite and non-negative");
+		}
+		this.#nextEligibleAtSeconds = Math.max(this.#nextEligibleAtSeconds, readyAtSeconds);
+	}
+
 	/**
 	 * Restores a persisted per-event cooldown readiness time.
 	 * @param eventId Stable dynamic-event identifier.

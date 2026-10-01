@@ -43,6 +43,9 @@ model Campaign {
 	characters      Character[]
 	messages        Message[]
 	encounterParticipants EncounterParticipant[]
+	facts           CampaignFact[]
+	narrativeSessionId String?           @unique
+	narrativeSession   NarrativeSession? @relation(fields: [narrativeSessionId], references: [id], onDelete: SetNull)
 }
 
 model Character {
@@ -136,6 +139,24 @@ model Message {
 	campaign    Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
 }
 
+model CampaignFact {
+	id           String    @id @default(cuid())
+	campaignId   String
+	what         String
+	who          Json
+	whenLabel    String
+	whereLabel   String
+	why          String
+	permanent    Boolean   @default(false)
+	supersedesId String?
+	resolvedAt   DateTime?
+	embedding    Json?
+	createdAt    DateTime  @default(now())
+	campaign     Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+	@@index([campaignId, resolvedAt])
+}
+
 model Account {
 	id                String  @id @default(cuid())
 	userId            String
@@ -176,6 +197,7 @@ model NarrativeSession {
 	notoriety        Int                @default(0)
 	level            Int                @default(1)
 	ledgerVersion    Int                @default(0)
+	nextEventEligibleAtSeconds Float     @default(0)
 	worldStateJson   String             @default("{}")
 	createdAt        DateTime           @default(now())
 	updatedAt        DateTime           @updatedAt
@@ -184,6 +206,7 @@ model NarrativeSession {
 	turns            TurnRow[]
 	eventCooldowns   EventCooldownRow[]
 	owner            User               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+	campaign         Campaign?
 
 	@@index([ownerId])
 }

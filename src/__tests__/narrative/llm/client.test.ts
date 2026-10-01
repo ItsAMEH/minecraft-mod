@@ -6,7 +6,7 @@ import type { LlmClient } from "@/lib/narrative/llm/client";
 describe("LlmClient contract", () => {
 	it("supports a provider-independent completion implementation", async () => {
 		const fakeClient: LlmClient = {
-			async complete(system, user, _responseSchema) {
+			async complete(system, user) {
 				return `${system}:${user}`;
 			},
 		};

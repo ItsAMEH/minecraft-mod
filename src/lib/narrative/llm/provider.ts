@@ -78,7 +78,8 @@ function toGeminiResponseSchema(schema: ZodType): unknown {
 	if (typeof generated !== "object" || generated === null || Array.isArray(generated)) {
 		throw new TypeError("Zod response schema did not produce an OpenAPI object");
 	}
-	const { $schema: _schemaDialect, ...responseSchema } = generated;
+	const responseSchema = { ...generated };
+	delete responseSchema.$schema;
 	return responseSchema;
 }
 

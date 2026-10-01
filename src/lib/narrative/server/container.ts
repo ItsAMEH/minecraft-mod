@@ -106,6 +106,7 @@ async function createDirector(
 	const vectorDim = DEFAULT_VECTOR_DIMENSION;
 	const embedder = createGeminiEmbedder(environment.NARRATIVE_LLM_API_KEY, vectorDim);
 	const tensionTracker = new TensionTracker(config.tension);
+	tensionTracker.restoreGlobalCooldown(session.nextEventEligibleAtSeconds);
 	for (const cooldown of cooldowns) {
 		tensionTracker.restoreEventCooldown(cooldown.eventId, cooldown.readyAtSeconds);
 	}

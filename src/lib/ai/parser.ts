@@ -27,8 +27,8 @@ export function stripInventoryLines(responseText: string): string {
 			!standaloneCurrencyLinePattern.test(line),
 		)
 		.join("\n")
-	.replace(/\n{3,}/gu, "\n\n")
-	.trim();
+		.replace(/\n{3,}/gu, "\n\n")
+		.trim();
 }
 
 /**

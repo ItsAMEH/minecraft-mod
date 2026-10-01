@@ -13,6 +13,7 @@ describe("PrismaNarrativeRepository", () => {
 					notoriety: 25,
 					level: 4,
 					ledgerVersion: 7,
+					nextEventEligibleAtSeconds: 90,
 					worldStateJson: "{\"health\":12}",
 				}),
 			},
@@ -25,6 +26,7 @@ describe("PrismaNarrativeRepository", () => {
 			notoriety: 25,
 			level: 4,
 			ledgerVersion: 7,
+			nextEventEligibleAtSeconds: 90,
 			worldState: { health: 12 },
 		});
 	});
@@ -94,6 +96,34 @@ describe("PrismaNarrativeRepository", () => {
 					sourceFactIds: ["GATE_OPENED"],
 					confidence: 0.9,
 				},
+			},
+		]);
+	});
+
+	it("persists the global event refractory deadline in the versioned transaction", async () => {
+		const updateCalls: unknown[] = [];
+		const fakeTransaction = {
+			narrativeSession: {
+				findUnique: async () => ({ id: "SESSION_A", ledgerVersion: 0 }),
+				updateMany: async () => ({ count: 1 }),
+				update: async (args: unknown) => {
+					updateCalls.push(args);
+				},
+			},
+		};
+		const fakePrisma = {
+			$transaction: async (fn: (transaction: unknown) => Promise<unknown>) => fn(fakeTransaction),
+		} as unknown as PrismaClient;
+		const repository = new PrismaNarrativeRepository(fakePrisma);
+
+		await repository.withVersion("SESSION_A", 0, async (writer) => {
+			await writer.saveGlobalEventCooldown("SESSION_A", 420);
+		});
+
+		expect(updateCalls).toEqual([
+			{
+				where: { id: "SESSION_A" },
+				data: { nextEventEligibleAtSeconds: 420 },
 			},
 		]);
 	});

@@ -28,6 +28,7 @@ export interface NarrativeWriteTransaction {
 	applyStatChanges(sessionId: string, changes: ResolvedStatChange[]): Promise<void>;
 	saveTurnResult(sessionId: string, result: TurnResult): Promise<void>;
 	saveEventCooldown(sessionId: string, event: DynamicEvent, readyAtSeconds: number): Promise<void>;
+	saveGlobalEventCooldown(sessionId: string, readyAtSeconds: number): Promise<void>;
 }
 
 /** Persistence boundary for narrative sessions and optimistic turn commits. */

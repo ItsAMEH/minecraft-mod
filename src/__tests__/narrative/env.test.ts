@@ -24,6 +24,14 @@ describe("loadNarrativeEnv", () => {
 		expect(parsed.NARRATIVE_LLM_PROVIDER).toBe("gemini");
 	});
 
+	it("defaults Director settings from the Campaign Gemini key", () => {
+		const parsed = loadNarrativeEnv({ DATABASE_URL: "file:./dev.db", GEMINI_API_KEY: "shared-test-key" });
+
+		expect(parsed.NARRATIVE_LLM_API_KEY).toBe("shared-test-key");
+		expect(parsed.NARRATIVE_LLM_MODEL).toBe("gemini-3.5-flash-lite");
+		expect(parsed.NARRATIVE_TMIN_SECONDS).toBe(180);
+	});
+
 	it("reports every missing or invalid setting together", () => {
 		try {
 			loadNarrativeEnv({});
@@ -32,8 +40,7 @@ describe("loadNarrativeEnv", () => {
 			expect(error).toBeInstanceOf(Error);
 			const message = error instanceof Error ? error.message : "";
 			expect(message).toContain("DATABASE_URL");
-			expect(message).toContain("NARRATIVE_LLM_PROVIDER");
-			expect(message).toContain("NARRATIVE_LAMBDA_0");
+			expect(message).toContain("NARRATIVE_LLM_API_KEY");
 		}
 	});
 });

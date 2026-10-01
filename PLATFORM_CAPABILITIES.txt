@@ -1,53 +1,67 @@
 AI Dungeon Master Platform: Capabilities and Current State
 ==========================================================
-Last audited: 2026-09-30
+Last audited: 2026-10-01
+CURRENT-STATE NOTE
+The RAG system and the standalone Narrative/NarrativeDirector module now run
+in parallel without conflict. The working copy of prisma/schema.prisma had
+drifted from the committed schema (it was missing the NarrativeSession family
+of models, Message.speakerName, and the already-migrated CampaignFact table);
+all of these were restored/added and the Prisma Client was regenerated against
+the existing dev.db, which already had every underlying table applied.
+The campaign chat endpoint (src/app/api/chat/route.ts) now retrieves relevant
+older transcript history and unresolved CampaignFact rows via the shared
+narrative retrieval primitives (BM25 + Gemini embeddings + reciprocal rank
+fusion + reranking) and injects them into the Gemini system prompt as a
+"Retrieved Context" section. The Dungeon Master prompt (src/lib/ai/prompts.ts)
+now also documents a pinned-facts-json block; the model's new/resolved facts
+are parsed (src/lib/ai/facts.ts), embedded, and persisted into CampaignFact
+inside the existing atomic message transaction (src/lib/ai/persistFacts.ts).
+Older NPC transcript entries are retrieved with an "NPC Name: dialogue" prefix;
+Campaign facts still reach the Director as structured entity and fact-ID inputs,
+not as display-label text.
+This is additive to, not a replacement for, the separate NarrativeDirector
+pipeline reachable through POST /api/narrative/turn, which still depends on
+its own NarrativeSession-scoped ledger and continues to function against the
+restored schema. A previously-fixed inventory-text leak in chat responses
+(stripInventoryLines) had also been reverted in the working tree; it was
+restored. Current verification: 124 tests pass across 35 files, TypeScript is
+clean, and ESLint reports no warnings or errors. The Campaign chat route retries
+a failed stream start once, but does not switch to a fallback model.
 
-The narrative engine's Gemini provider integration was verified end-to-end
-(director, provider, container, env, prompts, tokenizer/packer, response
-parsing, fallback/error handling). The director's model-completion retry no
-longer repeats a request after a provider-level failure (the provider already
-exhausted its own SDK retry and primary/fallback policy), and response parsing
-now defensively strips an accidental markdown JSON fence before validation.
-Unused @anthropic-ai/sdk and openai dependencies were removed, and stale
-Anthropic/OpenAI references in AGENTS.md, PROJECT_FILE_GUIDE.md, and the
-narrative container comment were corrected to describe the Gemini-only
-provider. Mocked tests now also cover a provider-level failure, a
-syntactically valid but schema-invalid model response, and a markdown-fenced
-valid response, alongside the existing narrative test suite (81 tests).
+Each Campaign lazily links to one NarrativeSession (Campaign.narrativeSessionId,
+migration 20261001022047_link_campaign_narrative_session), created on its first
+chat turn and owned by the campaign host. The Campaign chat route calls
+NarrativeDirector.evaluateDynamicEvent() without a model request or prose
+generation, passing the party's rounded average level, combat-derived tension and
+tags, setting, party/RAG entities, and active fact IDs surfaced by this turn's RAG
+retrieval. Event predicates use the current party level and retrieved fact IDs;
+notoriety and cooldowns remain in the NarrativeSession. A triggered event's
+promptFragment (at most one per turn) is added to the system instruction for the
+Campaign's single logical Gemini narration flow, for both player and system turns.
+The Campaign chat route remains the sole source of player-facing prose. Director
+failures are caught and logged without blocking the Campaign response. Missing
+dedicated NARRATIVE_* overrides now default from GEMINI_API_KEY and validated
+settings, so the active Campaign does not silently skip event evaluation solely
+because those optional overrides are absent. Mocked /api/chat integration tests
+verify retrieved facts reach Gemini and the Director, and triggered event cues
+reach narration; live provider calls are not exercised by those tests.
 
-Three follow-up gaps were closed. Ledger entries now persist and reload
-`sourceFactIds` (Prisma migration 20260930025431_add_ledger_source_fact_ids
-adds the column) instead of losing that link on reload. The narrative turn
-route accepts an optional caller-supplied scene `context` (tick seconds, raw
-tension, entities, location, time phase, tags), validated by Zod, falling
-back to safe defaults when omitted, so retrieval and tension can react to
-real scene state instead of always-empty placeholders. Every session's
-director now registers a default catalog of five tag-agnostic dynamic events
-(src/lib/narrative/events/catalog.ts) so TensionTracker.maybeTrigger has real
-candidates instead of an always-empty registry. The narrative test suite now
-covers 85 tests across 28 files, and `tsc --noEmit` remains clean.
-
-A tension-tracker double-gating concern raised in review was investigated and
-reverted: integrating hazard over the full idle duration past tMinSeconds
-(rather than resetting the hazard clock at that gate) caused the lambdaMax
-clamp to saturate probability to ~1 almost immediately, erasing notoriety and
-level sensitivity exactly when it matters most. The original reset-at-gate
-behavior is intentional and is now documented accordingly.
-
-Chat now filters malformed, unheaded inventory rows and currency lines from
-player-facing text before emitting any response chunks, while retaining the
-structured inventory/currency metadata used to update the side panel. Existing
-transcript rendering applies the same filter to previously persisted messages.
-Regression coverage includes screenshot-shaped equipment rows and currency.
-The full test suite passes 92 tests across 30 files; TypeScript is clean.
-
-The pre-Live platform uses Gemini 3.5 Flash Lite as its primary text model and
-automatically falls back to Gemini 3.1 Flash Lite on quota/rate-limit errors.
-Its character, campaign, inventory, and session modules are present, and the database schema,
-generated Prisma Client, and twelve recorded migrations have been validated in
+The pre-Live platform has been restored to Gemini 3.5 Flash Lite. Its character,
+campaign, inventory, and session modules are present, and the database schema,
+generated Prisma Client, and eleven recorded migrations have been validated in
 sync. Character portraits, campaign backgrounds, inventory icons, and chat
 identity art are available. Remaining product limitations are listed in
 Section 13; this is a development platform and is not production-hardened.
+
+Narrative event cooldowns now survive process restarts. NarrativeSession stores
+nextEventEligibleAtSeconds (migration 20261001023030_persist_narrative_event_refractory);
+the repository writes it in the same optimistic transaction as per-event cooldowns,
+and the Director restores it when rebuilding the session tracker. Director ticks
+count prior user/system campaign actions, not transcript rows, so multiple NPC
+bubbles do not accelerate the tension clock or cooldowns. The intensity-scaled
+refractory period therefore uses the intended seconds-per-action mapping. Added tracker restoration and Prisma
+writer tests. Current verification: 124 tests pass across 35 files; TypeScript,
+Prisma validation, and ESLint are clean.
 
 1. PRODUCT OVERVIEW
 -------------------
@@ -71,9 +85,6 @@ The project uses:
 - Prisma 6 with SQLite for persistence.
 - Auth.js / NextAuth v4 with the Prisma adapter and development credentials.
 - The official @google/genai SDK for Gemini requests.
-- Dungeon Master chat, opening, and recap text requests use GEMINI_MODEL as the
-	primary model and GEMINI_FALLBACK_MODEL as the quota-triggered fallback. Chat
-	switches models only before narrative text reaches the player.
 - GEMINI_IMAGE_MODEL optionally selects the image model and defaults to
 	gemini-2.5-flash-image for portraits, campaign backgrounds, and item icons.
 - Tailwind CSS utilities for the existing page styling.
@@ -81,33 +92,8 @@ The project uses:
   and a spacious narrative face for Dungeon Master responses.
 - React Markdown rendering for Dungeon Master messages, including bold and
 	italic narrative formatting while player-entered text remains literal.
-- Explicitly tagged or clearly attributed NPC speech is split into separate named
-	transcript messages with stable per-speaker initial avatars and colors, including
-	legacy untagged dialogue when its speaker can be identified from attribution
-	verbs including “repeats,” role titles, grammatical subjects/pronoun chains, or
-	established NPC names; sentence subjects take precedence over later-mentioned
-	object characters. Model-emitted `[NPC Dialogue: Name]` labels are normalized;
-	connector-word and truncated labels resolve from surrounding context and are
-	excluded from known NPC history. Placeholder `You` labels resolve to an
-	established NPC when context identifies one; synthetic “You say” echoes are
-	omitted. Saved NPC labels also honor adjacent dialogue attribution. Player
-	messages display the active character name in black text. NPC, Dungeon Master,
-	and player-character labels use 12px text.
-- Narrated ability skill checks animate a Three.js d20 below the character panel
-	and display the existing score, target, and outcome without rerolling.
-- Session transcript parsing, speaker inference, skill-check extraction, and
-	Markdown bubbles are memoized by transcript changes, avoiding full-history
-	processing on each player-composer keystroke. The inventory version fingerprint
-	is likewise cached until the server-provided inventory or currency changes.
-- The active-campaign directory fetches relation counts instead of full character
-	rows and the latest full transcript message when only party size/start state
-	are needed; campaign background data URLs are excluded from its initial payload
-	and artwork loads as cards approach the viewport.
-- Chat requests backed by a campaign memory ledger fetch only the latest 24
-	transcript messages; campaigns without a ledger retain their full legacy
-	context. Established NPC names load without transcript bodies.
-- Session initialization checks for an opening by ID only and loads at most 24
-	recent transcript entries when a recap is needed.
+- Named NPC dialogue is parsed into individual bubbles showing only the character
+	name; the NPC role and RAG/history prefix remain internal and structured.
 - Character Status footers are stripped from chat even when Gemini omits the
 	expected horizontal-rule delimiters; parsed status remains in the side panel,
 	which briefly highlights when a new update arrives.
@@ -129,7 +115,8 @@ The project uses:
 	persistent square icons, and Dungeon Master messages use a local illustrated
 	avatar.
 - The campaign transcript has a bounded dynamic-viewport scroll area with touch
-	scrolling on phones. Sign-out returns to the current origin and uses a mobile
+	scrolling on phones, with chat message body text reduced by 4px on mobile while
+	desktop typography remains unchanged. Sign-out returns to the current origin and uses a mobile
 	accessible tap target, preserving LAN-hosted session behavior.
 - The phone session provides a Focus chat toggle that hides navigation, campaign
 	details, action controls, and the character panel, leaving the conversation and
@@ -223,8 +210,6 @@ The current Prisma schema defines these models:
 
 SQLite is configured through DATABASE_URL. The documented local path is
 file:./dev.db, with the database file under prisma/dev.db in this workspace.
-The local SQLite database is ignored by Git and is not part of the published
-project files.
 
 Campaign ownership is represented by Campaign.hostId. Character ownership is
 represented by Character.userId. Character.campaign_id is optional so a
@@ -242,7 +227,7 @@ Character.description stores the optional character concept used by the opening
 scene and tailored starter-item generation. New characters may leave it empty;
 the Dungeon Master falls back to campaign plot, class, and ability context.
 
-The source schema matches the twelve current migrations. Prisma Client was
+The source schema matches the eleven current migrations. Prisma Client was
 regenerated after adding generated-art storage, and the local SQLite database
 reports all migrations applied.
 
@@ -524,8 +509,7 @@ Runtime prerequisites and limitations:
 - Gemini text quota errors now return a concise per-minute quota message instead
 	of raw provider JSON. Session opening/recap generation is serialized per
 	campaign, cached continuity summaries avoid repeat recap calls, and chat does
-	not immediately retry provider 429 responses on the same model; it tries the
-	configured fallback model instead.
+	not immediately retry provider 429 responses.
 - The waiting-room roster does not refresh live; players need to reload the page
 	after others join.
 - On first campaign initialization, characters with empty inventories receive
@@ -549,9 +533,6 @@ Required local configuration:
 - DATABASE_URL, normally file:./dev.db for the local SQLite database.
 - GEMINI_API_KEY, supplied privately in the local .env file.
 - GEMINI_MODEL is optional and defaults in code to gemini-3.5-flash-lite.
-- GEMINI_FALLBACK_MODEL is optional and defaults in code to
-	gemini-3.1-flash-lite. It is tried only when the primary model reports a quota
-	or rate-limit error; use an API model ID available to the configured key.
 - GEMINI_IMAGE_MODEL is optional and defaults in code to gemini-2.5-flash-image.
 - NEXTAUTH_URL and NEXTAUTH_SECRET should be configured for the local Auth.js
 	setup; do not put production credentials in source control.
@@ -579,83 +560,9 @@ the Windows Prisma engine DLL is locked.
 
 15. DATABASE MIGRATION HISTORY
 ------------------------------
-The prisma/migrations directory contains twelve migrations for core campaign and
+The prisma/migrations directory contains eleven migrations for core campaign and
 character models, unassigned characters, invite codes, Auth.js ownership,
 character timestamps, campaign genre/plot metadata, inventory/equipment/
-currency, character concept descriptions, combat encounter state with campaign
-continuity/request locking, generated artwork storage, and named transcript
-speakers. The local database currently reports all twelve migrations applied.
-
-16. DETERMINISTIC CONTINUITY MEMORY
------------------------------------
-The server-only src/lib/memory modules provide immutable pinned facts, defensive
-Set copying, a deterministic in-memory fact repository, and a bounded continuity
-ledger with capped recent history and turn payloads. Fact relevance combines
-marker overlap with configured priority and breaks score ties by code-unit ID
-ordering. Permanent facts are appended regardless of the non-permanent token
-budget; history, active turns, candidate filtering, and the candidate limit can
-also cause the assembled context to exceed or omit content relative to that
-budget. The Map repository is an in-memory cache/test double, not durable storage;
-SQLite remains the source of truth for serverless deployments. Focused checks run
-with `npm.cmd test`, and type-checking runs with `npx.cmd tsc --noEmit`.
-
-17. NARRATIVE RUNTIME FOUNDATION
---------------------------------
-src/lib/narrative/runtime.ts exposes a frozen runtime adapter with an injected
-clock returning Unix timestamps in milliseconds (ms) and an injected RNG
-returning samples in [0, 1). Provider outputs are validated on use; narrative
-logic does not read wall-clock time or global randomness directly. Its mirrored
-Vitest spec is src/__tests__/narrative/runtime.spec.ts and runs with `npm.cmd test`.
-
-18. NARRATIVE DOMAIN CONTRACTS
------------------------------
-src/lib/narrative/domain defines deterministic pinned-fact serialization and
-ordering, Zod validation for pinned facts, continuity ledger entries, referee
-and storyteller responses, and strict player turn request bodies. Referee and
-storyteller prompts require raw JSON matching their response contracts; dynamic
-stat and world-state keys are modeled as records. Mirrored Vitest specs reside in
-src/__tests__/narrative/domain and run with `npm.cmd test`.
-
-19. NARRATIVE MEMORY AND CONTEXT PACKING
----------------------------------------
-Stage 2 adds GPT-compatible token counting through the direct `gpt-tokenizer`
-dependency plus an explicitly non-hard-limit heuristic fallback. ContinuityLedger
-serializes in-memory mutations, returns deeply frozen snapshots, applies bounded
-history/buffer retention, and evicts the lowest-scored ledger event using
-recency and entity overlap. The context packer preserves whole records in fixed
-section order, sheds low-priority non-permanent core facts when necessary, skips
-overflowing evidence documents, and errors if mandatory context cannot fit.
-Mirrored specs under src/__tests__/narrative cover memory and packing behavior.
-
-20. NARRATIVE RETRIEVAL
-----------------------
-Stage 3 adds deterministic field-prefixed queries, a hand-rolled BM25 inverted
-index with no stopword removal, local hashing embeddings and cosine search, rank
-fusion, and an entity/recency/base-weight heuristic reranker with an injected
-clock. The hashing embedder is for tests and development only, not semantic
-retrieval. Retrieval behavior is covered by mirrored Vitest specs under
-src/__tests__/narrative/retrieval.
-
-21. NARRATIVE TENSION AND DYNAMIC EVENTS
-----------------------------------------
-Stage 4 adds configured Poisson hazard and probability tracking, EWMA tension
-hysteresis with dwell checks, weighted event selection with predicates and
-cooldowns, and a serialized in-memory event registry. `tMinSeconds` is treated
-as a hazard-free interval; hazard integrates only the elapsed duration beyond
-that threshold so notoriety and level remain influential under the configured
-hazard clamp. Mirrored specs under src/__tests__/narrative/tension and
-src/__tests__/narrative/events cover formulas, rate-independent event IDs, and
-registry predicates.
-
-22. NARRATIVE TURN WIRING
--------------------------
-Stage 5 adds a session-scoped RAG narrative director, provider-independent LLM
-client with server-only Anthropic/OpenAI adapters, strict server environment
-validation, and a Zod-validated POST route. Model output is retried once and
-validated before stat rules are applied. Turn writes use optimistic ledger
-versions and one Prisma transaction for facts, turns, ledger entries, stat state,
-cooldowns, and version increments; stale commits return HTTP 409. SQLite stores
-list-like model data in JSON columns, and session reads enforce owner identity.
-Per-event cooldowns hydrate on session startup. OpenAI configurations use the
-semantic embeddings endpoint; Anthropic configurations currently use lexical
-BM25 retrieval only. Mirrored Stage 5 tests run with `npm.cmd test`.
+currency, character concept descriptions, and combat encounter state with
+campaign continuity/request locking, plus generated artwork storage. The local
+database currently reports all eleven migrations applied.

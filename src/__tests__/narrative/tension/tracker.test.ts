@@ -76,6 +76,17 @@ describe("TensionTracker", () => {
 		expect(tracker.lowTensionSinceTick).toBeGreaterThanOrEqual(0);
 	});
 
+	it("restores the global refractory window after tracker reconstruction", () => {
+		const tracker = createTracker();
+		tracker.restoreGlobalCooldown(300);
+		tracker.updateTension(0, 250, 1);
+
+		expect(tracker.nextEligibleAtSeconds).toBe(300);
+		expect(tracker.isEligible(250)).toBe(false);
+		expect(tracker.isEligible(300)).toBe(true);
+		expect(() => tracker.restoreGlobalCooldown(-1)).toThrow(RangeError);
+	});
+
 	it("uses EWMA hysteresis and requires dwell before either state flip", () => {
 		const tracker = createTracker({ ...DEFAULT_TENSION_CONFIG, ewmaAlpha: 1, minDwellSeconds: 10 });
 		tracker.updateTension(1, 0, 1);

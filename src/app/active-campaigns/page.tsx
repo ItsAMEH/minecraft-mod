@@ -27,12 +27,10 @@ export default async function ActiveCampaignsPage() {
         { characters: { some: { userId: session.user.id } } },
       ],
     },
-    select: {
-      id: true,
-      name: true,
-      hostId: true,
+    include: {
       host: { select: { username: true } },
-      _count: { select: { characters: true, messages: true } },
+      characters: true,
+      messages: { orderBy: { timestamp: "desc" }, take: 1 },
     },
     orderBy: { name: "asc" },
   });
@@ -55,13 +53,13 @@ export default async function ActiveCampaignsPage() {
           {campaigns.length > 0 ? (
             <div className="mt-5 grid gap-4 sm:grid-cols-2">
               {campaigns.map((campaign) => {
-                const hasStarted = campaign._count.messages > 0;
+                const hasStarted = campaign.messages.length > 0;
                 const isHost = campaign.hostId === session.user.id;
                 return (
-                  <CampaignCardArtwork key={campaign.id} campaignId={campaign.id} initialImage={null}>
+                  <CampaignCardArtwork key={campaign.id} campaignId={campaign.id} initialImage={campaign.backgroundDataUrl}>
                     <div className="flex items-start justify-between gap-4">
                       <div><h3 className="font-semibold text-white">{campaign.name}</h3><p className="mt-1 text-sm text-slate-400">Host: {campaign.host?.username ?? "Unknown"}</p></div>
-                      <span className="shrink-0 text-sm font-semibold text-amber-300">{campaign._count.characters} / 6</span>
+                      <span className="shrink-0 text-sm font-semibold text-amber-300">{campaign.characters.length} / 6</span>
                     </div>
                     <div className="mt-5 flex flex-wrap gap-3">
                       <Link

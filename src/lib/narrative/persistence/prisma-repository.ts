@@ -112,6 +112,7 @@ export class PrismaNarrativeRepository implements NarrativeRepository {
 			notoriety: session.notoriety,
 			level: session.level,
 			ledgerVersion: session.ledgerVersion,
+			nextEventEligibleAtSeconds: session.nextEventEligibleAtSeconds,
 			worldState: readJsonRecord(session.worldStateJson),
 		};
 	}
@@ -318,6 +319,12 @@ export class PrismaNarrativeRepository implements NarrativeRepository {
 					where: { sessionId_eventId: { sessionId, eventId: event.id } },
 					create: { sessionId, eventId: event.id, readyAtSeconds },
 					update: { readyAtSeconds },
+				});
+			},
+			saveGlobalEventCooldown: async (sessionId, readyAtSeconds) => {
+				await transaction.narrativeSession.update({
+					where: { id: sessionId },
+					data: { nextEventEligibleAtSeconds: readyAtSeconds },
 				});
 			},
 		};

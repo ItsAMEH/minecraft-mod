@@ -1,19 +1,22 @@
 /** Authenticated, campaign-scoped Gemini text chat endpoint. */
 import { getServerSession } from "next-auth";
-import { GoogleGenAI, type GenerateContentResponse } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
+import { parseFactLedger } from "@/lib/ai/facts";
 import { parseLootResponse } from "@/lib/ai/loot";
 import { parseCampaignMemory } from "@/lib/ai/memory";
+import { retrieveRelevantFacts, retrieveRelevantHistory, type RetrievableFact } from "@/lib/ai/memoryRetrieval";
 import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionMetadata, stripInventoryLines } from "@/lib/ai/parser";
+import { normalizeStoredTranscriptMessages, parseTranscriptSegments } from "@/lib/ai/transcript";
+import { embedCampaignFacts, persistCampaignFacts } from "@/lib/ai/persistFacts";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
-import { isValidNpcSpeakerName, parseTranscriptSegments } from "@/lib/ai/transcript";
 import { classifyGeminiError, isGeminiRateLimitError } from "@/lib/ai/providerErrors";
-import { generateGeminiContentStreamWithFallback } from "@/lib/ai/gemini";
 import type { EncounterState } from "@/lib/engine/rules";
 import { prisma } from "@/lib/prisma";
+import { getDirector } from "@/lib/narrative/server/container";
 
 type ChatRequest = {
 	campaignId?: unknown;
@@ -26,7 +29,54 @@ type GeminiTextTurn = {
 	parts: Array<{ text: string }>;
 };
 
+const streamMarkers = ["```loot-json", "```campaign-memory", "**Character Status**", "---\n**Character Status**", "---\r\n**Character Status**", "[[NPC_DIALOGUE:", "[NPC Dialogue:"];
 const providerTimeoutMs = 60_000;
+/** Assumed real seconds per campaign turn, feeding the Narrative Director's tension clock. */
+const NARRATIVE_TICK_SECONDS = 60;
+/** Raw tension sample (0-1) supplied to the Director while the campaign is in combat. */
+const COMBAT_RAW_TENSION = 0.8;
+/** Raw tension sample (0-1) supplied to the Director outside of combat. */
+const DEFAULT_RAW_TENSION = 0.3;
+
+/** Extracts quoted spoken dialogue from a player's open-ended action. */
+function extractPlayerDialogue(message: string): string[] {
+	return [...message.matchAll(/"([^"\r\n]+)"/g)].map((match) => match[1].trim()).filter(Boolean);
+}
+
+/** Extracts internal thought markers without treating them as spoken dialogue. */
+function extractPlayerThoughts(message: string): string[] {
+	return [...message.matchAll(/\*{1,2}([^*\r\n]+)\*{1,2}/g)].map((match) => match[1].trim()).filter(Boolean);
+}
+
+/**
+ * Returns the narrative prefix that is safe to send before the final structured
+ * loot block or Character Status footer can be identified.
+ * @param text Complete Gemini text received so far.
+ * @param final Whether Gemini has finished and the complete text is available.
+ * @returns Safe character count for the streamed narrative prefix.
+ */
+function getStreamableLength(text: string, final: boolean): number {
+	if (final) {
+		return text.length;
+	}
+
+	const markerIndex = streamMarkers
+		.map((marker) => text.indexOf(marker))
+		.filter((index) => index >= 0)
+		.sort((left, right) => left - right)[0];
+	if (markerIndex !== undefined) {
+		return markerIndex;
+	}
+
+	// Hold only a possible split marker suffix; this lets normal narrative tokens through immediately.
+	for (let length = Math.min(Math.max(...streamMarkers.map((marker) => marker.length)) - 1, text.length); length > 0; length -= 1) {
+		const suffix = text.slice(-length);
+		if (streamMarkers.some((marker) => marker.startsWith(suffix))) {
+			return text.length - length;
+		}
+	}
+	return text.length;
+}
 
 /** Writes one server-sent event using JSON data for chunk-safe client parsing. */
 function writeSseEvent(controller: ReadableStreamDefaultController<Uint8Array>, encoder: TextEncoder, event: string, data: unknown): void {
@@ -46,10 +96,8 @@ function buildGeminiHistory(
 		const role = entry.role === "ai" || entry.role === "npc" ? "model" : "user";
 		const text = entry.role === "system"
 			? `[Authoritative System Action]\n${entry.content}`
-			: entry.role === "npc"
-				? `[NPC Dialogue: ${entry.speakerName ?? "NPC"}]\n${entry.content}`
-				: entry.role === "user" && entry.speakerName
-					? `[Player Character: ${entry.speakerName}]\n${entry.content}`
+			: entry.role === "npc" && entry.speakerName
+				? `NPC ${entry.speakerName}: ${entry.content}`
 				: entry.content;
 		const previous = turns.at(-1);
 		if (previous?.role === role) {
@@ -69,10 +117,80 @@ function buildGeminiHistory(
 }
 
 /**
+ * Evaluates the Narrative Director's tension/event rules for this turn, using the
+ * Campaign party level and its own RAG-retrieved facts as event-rule context, lazily linking the
+ * campaign to its NarrativeSession on first use. This makes NO model call and
+ * generates no narrative text; it only returns a triggered dynamic event's prompt
+ * fragment (if any) so the Campaign's single Gemini narration request can weave it
+ * in, keeping that request the sole source of player-facing prose.
+ * @param campaign Campaign fields needed to run and link a Director evaluation.
+ * @param playerMessage Current player or system action text.
+ * @param encounterState Current combat/out-of-combat state, used as a tension proxy.
+ * @param retrievedEntities Entity names surfaced by the Campaign's RAG retrieval this turn.
+ * @param retrievedFactIds Active Campaign fact IDs surfaced by this turn's RAG retrieval.
+ * @returns A dynamic-event prompt fragment to weave into the DM's response, or null.
+ * @sideEffects Lazily creates and links a NarrativeSession; commits cooldown state only when an event fires.
+ */
+async function runNarrativeDirectorTurn(
+	campaign: {
+		id: string;
+		hostId: string | null;
+		narrativeSessionId: string | null;
+		current_setting: string | null;
+		messages: Array<{ role: string }>;
+		characters: Array<{ name: string; level: number }>;
+	},
+	playerMessage: string,
+	encounterState: EncounterState,
+	retrievedEntities: string[],
+	retrievedFactIds: string[],
+): Promise<string | null> {
+	if (!campaign.hostId) {
+		return null;
+	}
+	try {
+		let narrativeSessionId = campaign.narrativeSessionId;
+		if (!narrativeSessionId) {
+			const createdSession = await prisma.narrativeSession.create({ data: { ownerId: campaign.hostId } });
+			narrativeSessionId = createdSession.id;
+			await prisma.campaign.update({ where: { id: campaign.id }, data: { narrativeSessionId } });
+		}
+		const director = await getDirector(narrativeSessionId, campaign.hostId);
+		const triggeredEvent = await director.evaluateDynamicEvent(
+			{
+				sessionId: narrativeSessionId,
+				type: "WRITTEN_NARRATIVE",
+				rawText: playerMessage,
+				tick: campaign.messages.filter((message) => message.role === "user" || message.role === "system").length,
+			},
+			{
+				tickSeconds: NARRATIVE_TICK_SECONDS,
+				rawTension: encounterState === "IN_COMBAT" ? COMBAT_RAW_TENSION : DEFAULT_RAW_TENSION,
+				entities: [...new Set([...campaign.characters.map((character) => character.name), ...retrievedEntities])],
+				location: campaign.current_setting?.trim() || "unknown",
+				timePhase: "unknown",
+				tags: encounterState === "IN_COMBAT" ? ["combat"] : [],
+			},
+			{
+				level: campaign.characters.length > 0
+					? Math.round(campaign.characters.reduce((total, character) => total + character.level, 0) / campaign.characters.length)
+					: undefined,
+				activeFactIds: retrievedFactIds,
+			},
+		);
+		return triggeredEvent?.promptFragment ?? null;
+	} catch (error) {
+		// The Director is an auxiliary tension/event layer; its failure must never block a Campaign turn.
+		console.warn("NarrativeDirector turn skipped:", error);
+		return null;
+	}
+}
+
+/**
  * Generates and stores one Dungeon Master response to a player or system action.
  * @param request JSON containing campaignId, message, and optional role.
- * @returns A streamed response and persisted narrator/NPC transcript segments, or an HTTP error.
- * @sideEffects Calls Gemini and persists the player turn, named transcript segments, loot, and memory.
+ * @returns The generated response or an HTTP error.
+ * @sideEffects Calls Gemini and persists both sides of the conversation.
  */
 export async function POST(request: Request): Promise<NextResponse> {
 	const session = await getServerSession(authOptions);
@@ -117,7 +235,11 @@ export async function POST(request: Request): Promise<NextResponse> {
 					currency: true,
 				},
 			},
+			// The complete transcript is required for long-range continuity and memory-tag recall.
+			messages: { orderBy: { timestamp: "asc" } },
 			encounterParticipants: { where: { isActive: true }, orderBy: { turnOrder: "asc" } },
+			// Unresolved facts are the RAG system's durable memory beyond the windowed transcript.
+			facts: { where: { resolvedAt: null }, orderBy: { createdAt: "asc" } },
 		},
 	});
 
@@ -127,9 +249,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 
 	const messageRole = body.role === "system" ? "system" : "user";
 	const playerMessage = body.message.trim();
-	const playerCharacterName = campaign.characters.find((character) => character.userId === session.user.id)?.name
-		?? session.user.name
-		?? "Player";
 	const encounterState = campaign.encounterState as EncounterState;
 	if (encounterState === "IN_COMBAT") {
 		const activeParticipant = campaign.encounterParticipants[campaign.currentTurnIndex];
@@ -141,22 +260,6 @@ export async function POST(request: Request): Promise<NextResponse> {
 		}
 	}
 
-	// A memory ledger replaces old transcript turns; campaigns without one keep the full legacy context.
-	const [queriedMessages, knownNpcSpeakers] = await Promise.all([
-		prisma.message.findMany({
-			where: { campaign_id: campaign.id },
-			orderBy: { timestamp: campaign.memorySummary ? "desc" : "asc" },
-			...(campaign.memorySummary ? { take: 24 } : {}),
-			select: { role: true, content: true, speakerName: true },
-		}),
-		prisma.message.findMany({
-			where: { campaign_id: campaign.id, role: "npc", speakerName: { not: null } },
-			distinct: ["speakerName"],
-			select: { speakerName: true },
-		}),
-	]);
-	const contextMessages = campaign.memorySummary ? queriedMessages.reverse() : queriedMessages;
-
 	const requestId = randomUUID();
 	const staleRequestAt = new Date(Date.now() - providerTimeoutMs * 2);
 	const lock = await prisma.campaign.updateMany({
@@ -167,7 +270,65 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "Another Dungeon Master response is already being generated for this campaign." }, { status: 409 });
 	}
 
+	// The database transcript remains complete; once a ledger exists, only recent turns plus that ledger enter Gemini.
+	const normalizedMessages = normalizeStoredTranscriptMessages(
+		campaign.messages.map((entry) => ({
+			id: entry.id,
+			role: entry.role,
+			content: entry.content,
+			speakerName: entry.speakerName,
+			timestamp: entry.timestamp.toISOString(),
+		})),
+		campaign.characters.map((character) => character.name),
+	);
+	const contextMessages = campaign.memorySummary ? normalizedMessages.slice(-24) : normalizedMessages;
 	const historicalTurns = buildGeminiHistory(contextMessages);
+	// Older messages the windowed context above already dropped are still searchable through RAG.
+	const olderMessages = campaign.memorySummary ? normalizedMessages.slice(0, -24) : [];
+	const retrievableFacts: RetrievableFact[] = campaign.facts.map((fact) => ({
+		id: fact.id,
+		what: fact.what,
+		who: Array.isArray(fact.who) ? fact.who.filter((entry): entry is string => typeof entry === "string") : [],
+		whenLabel: fact.whenLabel,
+		whereLabel: fact.whereLabel,
+		why: fact.why,
+		createdAt: fact.createdAt,
+		embedding: Array.isArray(fact.embedding) ? fact.embedding.filter((entry): entry is number => typeof entry === "number") : null,
+	}));
+	const [retrievedHistory, retrievedFacts] = await Promise.all([
+		retrieveRelevantHistory(
+			olderMessages.map((entry) => ({
+				id: entry.id,
+				content: entry.content,
+				speakerName: entry.speakerName,
+				timestamp: new Date(entry.timestamp),
+			})),
+			playerMessage,
+			{ apiKey: process.env.GEMINI_API_KEY },
+		),
+		retrieveRelevantFacts(retrievableFacts, playerMessage, { apiKey: process.env.GEMINI_API_KEY }),
+	]);
+	const retrievedExcerpts = [...retrievedFacts, ...retrievedHistory];
+	const retrievedContextBlock = retrievedExcerpts.length > 0
+		? retrievedExcerpts.map((entry) => `- ${entry}`).join("\n")
+		: null;
+	// Pass both identities and IDs from retrieved facts so Campaign event predicates can use the same RAG evidence.
+	const ragRetrievedFactIds = new Set(
+		retrievedFacts
+			.map((entry) => entry.match(/^\[\[FACT:([^\]]+)\]\]/)?.[1])
+			.filter((id): id is string => Boolean(id)),
+	);
+	const ragRetrievedEntities = retrievableFacts
+		.filter((fact) => ragRetrievedFactIds.has(fact.id))
+		.flatMap((fact) => fact.who);
+	// Evaluates the Director's tension/event rules for this turn; it makes no model call and generates no narrative text.
+	const narrativeEventHint = await runNarrativeDirectorTurn(
+		campaign,
+		playerMessage,
+		encounterState,
+		ragRetrievedEntities,
+		[...ragRetrievedFactIds],
+	);
 	const systemPrompt = buildSystemPrompt(
 		campaign.characters,
 		[
@@ -176,19 +337,22 @@ export async function POST(request: Request): Promise<NextResponse> {
 			campaign.plot ? `Player Plot: ${campaign.plot}` : null,
 		].filter((entry): entry is string => Boolean(entry)).join("\n"),
 		campaign.memorySummary,
+		retrievedContextBlock,
 	);
+	const dialogueRequirement = messageRole === "user"
+		? `\n\nNON-NEGOTIABLE PLAYER EXPRESSION REQUIREMENT:\nText wrapped in **double asterisks** is the player's private internal thought; never present it as spoken dialogue. Text wrapped in quotation marks is the player's spoken dialogue and must appear verbatim in your narrative execution. Resolve both the thought and the exact spoken words without changing the player's action.\nPLAYER INTERNAL THOUGHTS:\n${extractPlayerThoughts(playerMessage).join("\n") || "None explicitly marked."}\nVERBATIM SPOKEN DIALOGUE:\n${extractPlayerDialogue(playerMessage).join("\n") || "None explicitly quoted."}`
+		: "";
+	const narrativeEventInstruction = narrativeEventHint
+		? `\n\nDYNAMIC EVENT CUE (from the narrative tension engine; weave this naturally into your response as an emerging development, do not quote it verbatim):\n${narrativeEventHint}`
+		: "";
 	const systemInstruction = messageRole === "system"
-		? `${systemPrompt}\n\nAUTHORITATIVE SYSTEM ACTION TO RESOLVE:\n${playerMessage}`
-		: systemPrompt;
+		? `${systemPrompt}\n\nAUTHORITATIVE SYSTEM ACTION TO RESOLVE:\n${playerMessage}${narrativeEventInstruction}`
+		: `${systemPrompt}${dialogueRequirement}${narrativeEventInstruction}`;
 	const contents: GeminiTextTurn[] = [
 		...historicalTurns,
 		{
 			role: "user",
-			parts: [{
-				text: messageRole === "system"
-					? "Resolve the authoritative system action provided in the system instruction."
-					: `[Player Character: ${playerCharacterName}]\nPlayer action:\n${playerMessage}`,
-			}],
+			parts: [{ text: messageRole === "system" ? "Resolve the authoritative system action provided in the system instruction." : playerMessage }],
 		},
 	];
 
@@ -196,28 +360,25 @@ export async function POST(request: Request): Promise<NextResponse> {
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			let generatedText = "";
+			let emittedLength = 0;
 			const requestStartedAt = Date.now();
 			try {
 				// Open the SSE response before awaiting Gemini so a provider delay never looks like a frozen browser.
 				writeSseEvent(controller, encoder, "status", { message: "The Dungeon Master is preparing a response..." });
 				const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-				let responseIterator: AsyncGenerator<GenerateContentResponse, void, unknown> | undefined;
-				let firstChunk: IteratorResult<GenerateContentResponse, void> | undefined;
+				let responseStream: Awaited<ReturnType<GoogleGenAI["models"]["generateContentStream"]>>;
 				let lastProviderError: unknown;
 				for (let attempt = 1; attempt <= 2; attempt += 1) {
-					const candidateIterator = generateGeminiContentStreamWithFallback(gemini, {
-						contents,
-						config: { systemInstruction },
-					});
-					let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 					try {
-						firstChunk = await Promise.race([
-							candidateIterator.next(),
-							new Promise<never>((_, reject) => {
-								timeoutHandle = setTimeout(() => reject(new Error("Gemini did not start responding within 60 seconds.")), providerTimeoutMs);
-							}),
+						const providerStream = gemini.models.generateContentStream({
+							model: process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
+							contents,
+							config: { systemInstruction },
+						});
+						responseStream = await Promise.race([
+							providerStream,
+							new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Gemini did not start responding within 60 seconds.")), providerTimeoutMs)),
 						]);
-						responseIterator = candidateIterator;
 						lastProviderError = undefined;
 						break;
 					} catch (error) {
@@ -228,77 +389,81 @@ export async function POST(request: Request): Promise<NextResponse> {
 						if (attempt < 2) {
 							await new Promise((resolve) => setTimeout(resolve, 400));
 						}
-					} finally {
-						if (timeoutHandle) {
-							clearTimeout(timeoutHandle);
-						}
 					}
 				}
-				if (!responseIterator || !firstChunk) {
+				if (!responseStream!) {
 					throw lastProviderError instanceof Error ? lastProviderError : new Error("Gemini did not start responding.");
 				}
 				console.info("Gemini stream started", { campaignId: campaign.id, requestId, timeToStreamMs: Date.now() - requestStartedAt });
-				let nextChunk = firstChunk;
-				while (!nextChunk.done) {
-					const chunk = nextChunk.value;
+				for await (const chunk of responseStream) {
 					const chunkText = chunk.text ?? "";
-					if (chunkText) {
-						generatedText += chunkText;
+					if (!chunkText) {
+						continue;
 					}
-					nextChunk = await responseIterator.next();
+					generatedText += chunkText;
+					const safeLength = getStreamableLength(generatedText, false);
+					if (safeLength > emittedLength) {
+						// Chunk text is encoded as JSON inside SSE so newlines and partial UTF-8 tokens remain transport-safe.
+						writeSseEvent(controller, encoder, "chunk", { text: generatedText.slice(emittedLength, safeLength) });
+						emittedLength = safeLength;
+					}
 				}
 
 				const memoryResult = parseCampaignMemory(generatedText);
 				const { narrative: withoutLootBlock, awards } = parseLootResponse(memoryResult.narrative);
-				const characterStatus = parseCharacterStatusFooter(withoutLootBlock);
-				const text = stripInventoryLines(stripConditionMetadata(stripCharacterStatusFooter(withoutLootBlock)))
+				const factLedgerResult = parseFactLedger(withoutLootBlock);
+				const characterStatus = parseCharacterStatusFooter(factLedgerResult.narrative);
+				let text = stripInventoryLines(stripConditionMetadata(stripCharacterStatusFooter(factLedgerResult.narrative)))
 					.replace(/\n{3,}/g, "\n\n")
 					.trim();
 				if (!text) {
 					throw new Error("The Dungeon Master returned an empty response.");
 				}
-				// Buffer until cleanup is complete so malformed inventory text is never briefly shown in chat.
-				writeSseEvent(controller, encoder, "chunk", { text });
-				const knownNpcNames = knownNpcSpeakers.flatMap((entry) =>
-					entry.speakerName && isValidNpcSpeakerName(entry.speakerName)
-						? [entry.speakerName]
-						: [],
-				);
-				const transcriptSegments = parseTranscriptSegments(
+				// Embed before the write transaction; Gemini I/O must never happen inside the atomic commit below.
+				const embeddedFacts = await embedCampaignFacts(factLedgerResult.newFacts, process.env.GEMINI_API_KEY);
+				const spokenDialogue = extractPlayerDialogue(playerMessage);
+				if (messageRole === "user" && spokenDialogue.some((dialogue) => !text.includes(dialogue))) {
+					// Enforce only quoted speech verbatim; private thoughts must never be converted into spoken dialogue.
+					const missingDialogue = spokenDialogue.filter((dialogue) => !text.includes(dialogue));
+					text = `You say, "${missingDialogue.join('" and "')}"\n\n${text}`;
+				}
+				const knownNpcNames = [...new Set(
+					normalizedMessages.flatMap((entry) => entry.role === "npc" && entry.speakerName ? [entry.speakerName] : []),
+				)];
+			const lastNpcSpeaker = [...normalizedMessages].reverse()
+				.find((entry) => entry.role === "npc" && entry.speakerName)?.speakerName ?? null;
+				const parsedTranscriptSegments = parseTranscriptSegments(
 					text,
 					false,
 					campaign.characters.map((character) => character.name),
 					knownNpcNames,
+				lastNpcSpeaker,
 				);
-				if (transcriptSegments.length === 0) {
-					throw new Error("The Dungeon Master returned no readable transcript segments.");
-				}
+				const transcriptSegments = parsedTranscriptSegments.length > 0
+					? parsedTranscriptSegments
+					: [{ role: "ai" as const, content: text }];
+				text = transcriptSegments.map((segment) => segment.content).join("\n\n");
+				const turnTimestamp = Date.now();
 				const recipient = campaign.characters.find((character) => character.userId === session.user.id);
 
 				// Persist the complete response only after streaming ends, keeping narrative, loot, and currency atomic.
 				const updatedCharacter = await prisma.$transaction(async (transaction) => {
-					const responseTimestamp = new Date();
 					await transaction.message.create({
-						data: {
-							role: messageRole,
-							content: playerMessage,
-							speakerName: messageRole === "user" ? playerCharacterName : null,
-							timestamp: responseTimestamp,
-							campaign_id: campaign.id,
-						},
+						data: { role: messageRole, content: playerMessage, timestamp: new Date(turnTimestamp), campaign_id: campaign.id },
 					});
-					const transcriptMessages = [];
 					for (const [index, segment] of transcriptSegments.entries()) {
-						transcriptMessages.push(await transaction.message.create({
+						await transaction.message.create({
 							data: {
 								role: segment.role,
 								content: segment.content,
-								speakerName: segment.speakerName,
-								timestamp: new Date(responseTimestamp.getTime() + index + 1),
+								speakerName: segment.role === "npc" ? segment.speakerName ?? null : null,
+								timestamp: new Date(turnTimestamp + index + 1),
 								campaign_id: campaign.id,
 							},
-						}));
+						});
 					}
+					await persistCampaignFacts(transaction, campaign.id, embeddedFacts, factLedgerResult.resolvedFactIds);
+
 					if (awards.length > 0) {
 						await persistLootAwards(
 							transaction,
@@ -311,27 +476,30 @@ export async function POST(request: Request): Promise<NextResponse> {
 						await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: memoryResult.summary, memoryUpdatedAt: new Date() } });
 					}
 
-					const character = recipient
-						? await transaction.character.findUnique({
-								where: { id: recipient.id },
-								include: {
-									inventoryItems: {
-										include: { item: true },
-										orderBy: { item: { name: "asc" } },
-									},
-									currency: true,
+					return recipient
+						? transaction.character.findUnique({
+							where: { id: recipient.id },
+							include: {
+								inventoryItems: {
+									include: { item: true },
+									orderBy: { item: { name: "asc" } },
 								},
-							})
+								currency: true,
+							},
+						})
 						: null;
-					return { character, transcriptMessages };
 				});
 
+				if (text.length > emittedLength) {
+					writeSseEvent(controller, encoder, "chunk", { text: text.slice(emittedLength) });
+				}
 				writeSseEvent(controller, encoder, "metadata", {
 					marker: "[METADATA]",
-					messages: updatedCharacter.transcriptMessages,
+					text,
+					segments: transcriptSegments,
 					characterStatus,
-					inventoryItems: updatedCharacter.character?.inventoryItems ?? [],
-					currency: updatedCharacter.character?.currency ?? null,
+					inventoryItems: updatedCharacter?.inventoryItems ?? [],
+					currency: updatedCharacter?.currency ?? null,
 					requestId,
 				});
 				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });

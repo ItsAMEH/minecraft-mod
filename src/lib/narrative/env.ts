@@ -1,6 +1,6 @@
 import 'server-only';
 // src/lib/narrative/env.ts
-/** Stage 5 assumption: provider is selected explicitly and all token/time/rate inputs are positive finite values. */
+/** Stage 5 assumption: Gemini is the provider; narrative settings default from the Campaign Gemini configuration when not overridden. */
 
 import { z } from "zod";
 
@@ -23,6 +23,18 @@ export interface NarrativeEnv {
 const GEMINI_MAX_INPUT_TOKENS = 1_048_576;
 /** Gemini 3.x maximum output token count. */
 const GEMINI_MAX_OUTPUT_TOKENS = 65_536;
+/** Defaults shared with .env.example for NarrativeDirector-only configuration. */
+const DEFAULT_NARRATIVE_ENVIRONMENT = {
+	provider: "gemini",
+	model: "gemini-3.5-flash-lite",
+	fallbackModel: "gemini-3.1-flash-lite",
+	maxContextTokens: "12000",
+	reservedOutputTokens: "1200",
+	tMinSeconds: "180",
+	refractoryBaseSeconds: "60",
+	lambdaBase: "0.003",
+	lambda0: "0.002",
+} as const;
 
 const narrativeEnvSchema = z.object({
 	DATABASE_URL: z.string().trim().min(1),
@@ -47,7 +59,34 @@ const narrativeEnvSchema = z.object({
 export function loadNarrativeEnv(
 	source: Record<string, string | undefined> = process.env,
 ): NarrativeEnv {
-	const result = narrativeEnvSchema.safeParse(source);
+	const normalizedSource = {
+		...source,
+		NARRATIVE_LLM_PROVIDER:
+			configuredValue(source.NARRATIVE_LLM_PROVIDER) ?? DEFAULT_NARRATIVE_ENVIRONMENT.provider,
+		NARRATIVE_LLM_API_KEY:
+			configuredValue(source.NARRATIVE_LLM_API_KEY) ?? configuredValue(source.GEMINI_API_KEY),
+		NARRATIVE_LLM_MODEL:
+			configuredValue(source.NARRATIVE_LLM_MODEL)
+			?? configuredValue(source.GEMINI_MODEL)
+			?? DEFAULT_NARRATIVE_ENVIRONMENT.model,
+		NARRATIVE_LLM_FALLBACK_MODEL:
+			configuredValue(source.NARRATIVE_LLM_FALLBACK_MODEL)
+			?? configuredValue(source.GEMINI_FALLBACK_MODEL)
+			?? DEFAULT_NARRATIVE_ENVIRONMENT.fallbackModel,
+		NARRATIVE_MAX_CONTEXT_TOKENS:
+			configuredValue(source.NARRATIVE_MAX_CONTEXT_TOKENS) ?? DEFAULT_NARRATIVE_ENVIRONMENT.maxContextTokens,
+		NARRATIVE_RESERVED_OUTPUT_TOKENS:
+			configuredValue(source.NARRATIVE_RESERVED_OUTPUT_TOKENS) ?? DEFAULT_NARRATIVE_ENVIRONMENT.reservedOutputTokens,
+		NARRATIVE_TMIN_SECONDS:
+			configuredValue(source.NARRATIVE_TMIN_SECONDS) ?? DEFAULT_NARRATIVE_ENVIRONMENT.tMinSeconds,
+		NARRATIVE_REFRACTORY_BASE_SECONDS:
+			configuredValue(source.NARRATIVE_REFRACTORY_BASE_SECONDS) ?? DEFAULT_NARRATIVE_ENVIRONMENT.refractoryBaseSeconds,
+		NARRATIVE_LAMBDA_BASE:
+			configuredValue(source.NARRATIVE_LAMBDA_BASE) ?? DEFAULT_NARRATIVE_ENVIRONMENT.lambdaBase,
+		NARRATIVE_LAMBDA_0:
+			configuredValue(source.NARRATIVE_LAMBDA_0) ?? DEFAULT_NARRATIVE_ENVIRONMENT.lambda0,
+	};
+	const result = narrativeEnvSchema.safeParse(normalizedSource);
 	if (result.success) {
 		return result.data;
 	}
@@ -75,4 +114,9 @@ function compareIds(a: string, b: string): number {
 		return 1;
 	}
 	return 0;
+}
+
+/** Returns the first non-empty environment value after trimming surrounding whitespace. */
+function configuredValue(...values: Array<string | undefined>): string | undefined {
+	return values.find((value) => typeof value === "string" && value.trim().length > 0)?.trim();
 }

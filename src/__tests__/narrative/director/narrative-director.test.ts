@@ -1,7 +1,7 @@
 // src/__tests__/narrative/director/narrative-director.test.ts
 import { describe, expect, it } from "vitest";
 import type { LedgerEntry, PinnedFact, TurnPayload } from "@/lib/narrative/domain/types";
-import { EventRegistry } from "@/lib/narrative/events/registry";
+import { EventRegistry, type DynamicEvent } from "@/lib/narrative/events/registry";
 import type { LlmClient } from "@/lib/narrative/llm/client";
 import { ContinuityLedger } from "@/lib/narrative/ledger/continuity-ledger";
 import { packContext } from "@/lib/narrative/ledger/context-packer";
@@ -84,6 +84,7 @@ class FakeNarrativeRepository implements NarrativeRepository {
 		notoriety: 10,
 		level: 3,
 		ledgerVersion: 0,
+		nextEventEligibleAtSeconds: 0,
 		worldState: { health: 9 },
 	};
 	#tail: Promise<void> = Promise.resolve();
@@ -148,6 +149,9 @@ class FakeNarrativeRepository implements NarrativeRepository {
 					this.results.push(turnResult);
 				},
 				saveEventCooldown: async () => undefined,
+				saveGlobalEventCooldown: async (_sessionId, readyAtSeconds) => {
+					this.session.nextEventEligibleAtSeconds = readyAtSeconds;
+				},
 			});
 			this.session.ledgerVersion += 1;
 			return resultValue;
@@ -181,6 +185,7 @@ function makeHarness(
 		afterComplete?: () => Promise<void>;
 		rules?: Readonly<Record<string, { min: number; max: number; locked: boolean }>>;
 		llm?: CountedLlmClient;
+		eventRegistry?: EventRegistry;
 	} = {},
 ) {
 	const ledger = new ContinuityLedger({ tokenCounter: counter, now: () => 0 });
@@ -192,7 +197,7 @@ function makeHarness(
 		promptRouter: new DefaultPromptRouter(),
 		ledger,
 		tracker: new TensionTracker(DEFAULT_TENSION_CONFIG),
-		eventRegistry: new EventRegistry(),
+		eventRegistry: options.eventRegistry ?? new EventRegistry(),
 		bm25: new Bm25Index(),
 		vector: { index: new InMemoryVectorIndex(embedder.dim), embedder },
 		reranker: new HeuristicReranker(clock),
@@ -380,5 +385,81 @@ describe("NarrativeDirector", () => {
 		expect(result.narrativeText).toBe("The gate shudders quietly.");
 		expect(result.refereeRejected).toBe(false);
 		expect(result.ledgerVersion).toBe(1);
+	});
+
+	it("evaluateDynamicEvent triggers an event and commits cooldowns without calling the model", async () => {
+		const stormEvent: DynamicEvent = {
+			id: "STORM",
+			minLevel: 0,
+			baseIntensity: 2,
+			requiredTags: [],
+			forbiddenFactIds: [],
+			promptFragment: "A storm rolls in from the coast.",
+			weight: 1,
+			cooldownSeconds: 120,
+		};
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register(stormEvent);
+		const harness = makeHarness([], { eventRegistry });
+
+		const triggeredEvent = await harness.director.evaluateDynamicEvent(
+			{ ...input, tick: 210 },
+			{ ...context, tickSeconds: 1 },
+		);
+
+		expect(harness.llm.calls).toBe(0);
+		expect(triggeredEvent?.id).toBe("STORM");
+		expect(harness.ledger.version()).toBe(1);
+		expect(harness.repository.session.ledgerVersion).toBe(1);
+		expect(harness.repository.turns).toEqual([]);
+		expect(harness.repository.history).toEqual([]);
+	});
+
+	it("evaluateDynamicEvent returns null and leaves state unchanged when no event fires", async () => {
+		const harness = makeHarness([]);
+
+		const triggeredEvent = await harness.director.evaluateDynamicEvent(
+			{ ...input, tick: 1 },
+			{ ...context, tickSeconds: 1 },
+		);
+
+		expect(harness.llm.calls).toBe(0);
+		expect(triggeredEvent).toBeNull();
+		expect(harness.ledger.version()).toBe(0);
+		expect(harness.repository.session.ledgerVersion).toBe(0);
+	});
+
+	it("evaluateDynamicEvent uses campaign level and retrieved RAG facts for event predicates", async () => {
+		const levelEvent: DynamicEvent = {
+			id: "LEVEL_EVENT",
+			minLevel: 4,
+			baseIntensity: 1,
+			requiredTags: [],
+			forbiddenFactIds: ["RETRIEVED_FACT"],
+			promptFragment: "A level-appropriate event begins.",
+			weight: 1,
+			cooldownSeconds: 120,
+		};
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register(levelEvent);
+		const harness = makeHarness([], { eventRegistry });
+
+		const triggeredEvent = await harness.director.evaluateDynamicEvent(
+			{ ...input, tick: 210 },
+			{ ...context, tickSeconds: 1 },
+			{ level: 4, activeFactIds: [] },
+		);
+
+		expect(triggeredEvent?.id).toBe("LEVEL_EVENT");
+
+		const blockedHarness = makeHarness([], { eventRegistry });
+		const blockedEvent = await blockedHarness.director.evaluateDynamicEvent(
+			{ ...input, tick: 210 },
+			{ ...context, tickSeconds: 1 },
+			{ level: 4, activeFactIds: ["RETRIEVED_FACT"] },
+		);
+
+		expect(blockedEvent).toBeNull();
+		expect(blockedHarness.llm.calls).toBe(0);
 	});
 });

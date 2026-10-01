@@ -30,10 +30,11 @@ import { toSearchString } from "@/lib/narrative/retrieval/query";
 import type { Reranker } from "@/lib/narrative/retrieval/reranker";
 import type { TensionConfig } from "@/lib/narrative/tension/config";
 import type { TensionTracker } from "@/lib/narrative/tension/tracker";
-import type { NarrativeContext, PlayerInput, ResolvedStatChange, TurnResult } from "@/lib/narrative/director/contracts";
+import type { DynamicEventEvaluationContext, NarrativeContext, PlayerInput, ResolvedStatChange, TurnResult } from "@/lib/narrative/director/contracts";
 import type { PromptRouter, RoutedPrompt } from "@/lib/narrative/director/prompt-router";
 import type { StatRuleSet } from "@/lib/narrative/director/stat-rules";
 import { NarrativeTransaction } from "@/lib/narrative/director/transaction";
+import type { DynamicEvent } from "@/lib/narrative/events/registry";
 
 /** Maximum evidence documents considered before context-budget packing. */
 export const DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT = 50;
@@ -341,6 +342,9 @@ export class NarrativeDirector {
 					const resolvedAtSeconds = input.tick * context.tickSeconds;
 					const readyAtSeconds = resolvedAtSeconds + triggeredEvent.cooldownSeconds;
 					await writer.saveEventCooldown(input.sessionId, triggeredEvent, readyAtSeconds);
+					const globalReadyAtSeconds =
+						resolvedAtSeconds + this.#config.tension.refractoryBaseSeconds * triggeredEvent.baseIntensity;
+					await writer.saveGlobalEventCooldown(input.sessionId, globalReadyAtSeconds);
 				}
 			},
 			afterCommit: triggeredEvent
@@ -351,6 +355,65 @@ export class NarrativeDirector {
 
 		// 10. Return the completed result with the version assigned by the successful atomic commit.
 		return { ...turnResult, ledgerVersion: committedVersion };
+	}
+
+	/**
+	 * Evaluates tension and event-trigger rules for one turn without any model call.
+	 * Intended for a caller (such as a Campaign's own Gemini-backed narration) that
+	 * supplies its own RAG-retrieved context and writes its own player-facing prose;
+	 * this method never generates narrative text and commits only when an event fires.
+	 * @param input Validated player turn identifying the session and tick.
+	 * @param context Scene tension and tag metadata, informed by the caller's RAG retrieval.
+	 * @param evaluationContext Optional current Campaign level and RAG-retrieved active facts for event predicates.
+	 * @returns The event triggered this turn (at most one), or null.
+	 * @throws StaleStateError when another turn commits from the same earlier version.
+	 */
+	async evaluateDynamicEvent(
+		input: PlayerInput,
+		context: NarrativeContext,
+		evaluationContext: DynamicEventEvaluationContext = {},
+	): Promise<DynamicEvent | null> {
+		const beginVersion = this.#ledger.version();
+		const session = await this.#repository.loadSession(input.sessionId);
+		if (!session) {
+			throw new Error("Narrative session was not found");
+		}
+
+		const eventLevel = evaluationContext.level ?? session.level;
+		const activeFactIds = [...new Set(evaluationContext.activeFactIds ?? [])];
+		this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+		const eligibleEvents = await this.#eventRegistry.eligible(eventLevel, context.tags, activeFactIds);
+		const triggeredEvent = this.#tracker.maybeTrigger(
+			input.tick,
+			session.notoriety,
+			eventLevel,
+			eligibleEvents,
+			this.#rng,
+			{ tags: context.tags, activeFactIds },
+		);
+		if (!triggeredEvent) {
+			return null;
+		}
+
+		const transaction = new NarrativeTransaction({
+			sessionId: input.sessionId,
+			beginVersion,
+			ledger: this.#ledger,
+			repository: this.#repository,
+			batch: { factsToPin: [], resolvedFactIds: [], ledgerEntries: [], turns: [] },
+			persist: async (writer) => {
+				const resolvedAtSeconds = input.tick * context.tickSeconds;
+				const readyAtSeconds = resolvedAtSeconds + triggeredEvent.cooldownSeconds;
+				await writer.saveEventCooldown(input.sessionId, triggeredEvent, readyAtSeconds);
+				const globalReadyAtSeconds =
+					resolvedAtSeconds + this.#config.tension.refractoryBaseSeconds * triggeredEvent.baseIntensity;
+				await writer.saveGlobalEventCooldown(input.sessionId, globalReadyAtSeconds);
+			},
+			afterCommit: [() => this.#tracker.onEventResolved(input.tick, context.tickSeconds, triggeredEvent.baseIntensity)],
+		});
+		await this.#ledger.commit(transaction);
+
+		return triggeredEvent;
 	}
 
 	/** Builds the current structured retrieval query from input and scene context. */

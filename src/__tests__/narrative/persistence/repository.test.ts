@@ -13,6 +13,7 @@ describe("NarrativeRepository contract", () => {
 			applyStatChanges: async () => { writes.push("stats"); },
 			saveTurnResult: async () => { writes.push("result"); },
 			saveEventCooldown: async () => { writes.push("cooldown"); },
+			saveGlobalEventCooldown: async () => { writes.push("global-cooldown"); },
 		};
 		const repository: NarrativeRepository = {
 			loadSession: async () => null,

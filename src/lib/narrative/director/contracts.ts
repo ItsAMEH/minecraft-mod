@@ -23,6 +23,14 @@ export interface NarrativeContext {
 	tags: string[];
 }
 
+/** Campaign state supplied to dynamic-event rules by an external narration pipeline. */
+export interface DynamicEventEvaluationContext {
+	/** Current party level used by minimum-level event predicates; omitted to use the NarrativeSession level. */
+	level?: number;
+	/** Active fact IDs surfaced by the caller's current RAG retrieval. */
+	activeFactIds?: string[];
+}
+
 /** Final public result from one director turn. */
 export interface TurnResult {
 	sessionId: string;
@@ -50,6 +58,7 @@ export interface NarrativeSessionState {
 	notoriety: number;
 	level: number;
 	ledgerVersion: number;
+	nextEventEligibleAtSeconds: number;
 	worldState: Record<string, unknown>;
 }
 

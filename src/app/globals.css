@@ -33,6 +33,12 @@ h3 {
 	line-height: 1.8;
 }
 
+@media (max-width: 639px) {
+	.dm-narrative {
+		font-size: calc(1rem - 4px);
+	}
+}
+
 .dm-narrative p + p {
 	margin-top: 1rem;
 }

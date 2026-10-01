@@ -1,6 +1,6 @@
 // src/__tests__/narrative/llm/provider.test.ts
 import { describe, expect, it } from "vitest";
-import { ApiError, type EmbedContentParameters, type EmbedContentResponse, type GenerateContentParameters, type GenerateContentResponse } from "@google/genai";
+import { ApiError, type EmbedContentResponse, type GenerateContentParameters, type GenerateContentResponse } from "@google/genai";
 import { refereeResponseSchema } from "@/lib/narrative/domain/schemas";
 import {
 	createLlmProvider,
@@ -28,7 +28,7 @@ function fakeClient(
 			}
 			return step ?? responseWithText("");
 		},
-		async embedContent(_parameters: EmbedContentParameters): Promise<EmbedContentResponse> {
+		async embedContent(): Promise<EmbedContentResponse> {
 			return { embeddings: [] } as EmbedContentResponse;
 		},
 	};
