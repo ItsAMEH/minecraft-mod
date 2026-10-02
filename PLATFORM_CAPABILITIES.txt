@@ -57,6 +57,10 @@ inside the existing atomic message transaction (src/lib/ai/persistFacts.ts).
 Older NPC transcript entries are retrieved with an "NPC Name: dialogue" prefix;
 Campaign facts still reach the Director as structured entity and fact-ID inputs,
 not as display-label text.
+On 2026-10-02, four missing 128-dimensional embeddings were backfilled for
+unresolved facts in an active campaign. The configured database now has valid
+embeddings for 18 of 20 unresolved facts; the remaining two are still searchable
+through BM25 lexical retrieval.
 This is additive to, not a replacement for, the separate NarrativeDirector
 pipeline reachable through POST /api/narrative/turn, which still depends on
 its own NarrativeSession-scoped ledger and continues to function against the
