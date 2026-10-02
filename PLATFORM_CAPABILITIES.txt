@@ -37,7 +37,8 @@ normal sign-in. Admin elevation accepts any non-empty private `ADMIN_PASSWORD`
 and expires after eight hours. Choose a strong value and set it in local and
 deployed environments before admin sign-in; the secret is intentionally not
 stored in source control. The authenticated /admin directory lists all
-campaigns and characters read-only.
+campaigns and characters read-only. Each campaign can expand its complete
+conversation history, lazy-loaded oldest-first through an admin-only endpoint.
 
 The RAG system and the standalone Narrative/NarrativeDirector module now run
 in parallel without conflict. The working copy of prisma/schema.prisma had
@@ -61,7 +62,7 @@ pipeline reachable through POST /api/narrative/turn, which still depends on
 its own NarrativeSession-scoped ledger and continues to function against the
 restored schema. A previously-fixed inventory-text leak in chat responses
 (stripInventoryLines) had also been reverted in the working tree; it was
-restored. Current verification: 136 tests pass across 38 files, TypeScript is
+restored. Current verification: 139 tests pass across 39 files, TypeScript is
 clean, and ESLint reports no warnings or errors. The Campaign chat route retries
 a failed stream start once, but does not switch to a fallback model.
 
@@ -95,7 +96,7 @@ and the Director restores it when rebuilding the session tracker. Director ticks
 count prior user/system campaign actions, not transcript rows, so multiple NPC
 bubbles do not accelerate the tension clock or cooldowns. The intensity-scaled
 refractory period therefore uses the intended seconds-per-action mapping. Added tracker restoration and Prisma
-writer tests. Current verification: 136 tests pass across 38 files; TypeScript,
+writer tests. Current verification: 139 tests pass across 39 files; TypeScript,
 Prisma validation, and ESLint are clean.
 
 1. PRODUCT OVERVIEW
@@ -538,6 +539,7 @@ result but does not determine or reroll the local arithmetic.
 /                         Authenticated front-page campaign dashboard
 /admin                    Admin-only read-only directory of every campaign and character
 /active-campaigns         Active campaign list, continue/start, close/leave
+/api/admin/campaigns/[campaignId]/messages Admin-only full campaign transcript
 /api/auth/[...nextauth]   Auth.js GET/POST handler
 /api/artwork/portrait     Authenticated character portrait generation
 /api/artwork/campaign/[campaignId] Authenticated persisted campaign background

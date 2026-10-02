@@ -4,6 +4,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import CampaignConversation from "./CampaignConversation";
 
 /**
  * Loads and displays the global campaign and character directory.
@@ -72,6 +73,9 @@ export default async function AdminPage() {
 										{campaign.characters.length > 0 ? <ul className="mt-2 space-y-1 text-sm text-slate-300">{campaign.characters.map((character) => <li key={character.id}>{character.name} · Lv {character.level} {character.class}</li>)}</ul> : <p className="mt-2 text-sm text-slate-500">No assigned characters</p>}
 									</div>
 									<p className="text-sm capitalize text-slate-400">{campaign.status}</p>
+									<div className="md:col-span-3">
+										<CampaignConversation campaignId={campaign.id} messageCount={campaign._count.messages} />
+									</div>
 								</article>
 							))}
 						</div>
