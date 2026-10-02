@@ -1,6 +1,6 @@
 AI Dungeon Master Platform: Capabilities and Current State
 ==========================================================
-Last audited: 2026-10-01
+Last audited: 2026-10-02
 CURRENT-STATE NOTE
 2026-10-01 deployment update: Prisma now targets Neon PostgreSQL. The isolated
 app-migration-dev branch has a minecraft_mod database with the PostgreSQL
@@ -30,7 +30,14 @@ Player-facing chat and session initialization now use Gemini text generation,
 with gemini-3.5-flash-lite primary and gemini-3.1-flash-lite fallback on quota
 errors before output. Gemini embeddings and artwork remain separate API calls.
 Google OAuth access is still subject to the consent screen's testing/publishing
-status.
+status. The custom sign-in form starts with one blank Username input and offers
+`iiluvmemo-admin` as a suggestion. Entering that exact username reveals an
+animated password input; other usernames keep the password field hidden and use
+normal sign-in. Admin elevation accepts any non-empty private `ADMIN_PASSWORD`
+and expires after eight hours. Choose a strong value and set it in local and
+deployed environments before admin sign-in; the secret is intentionally not
+stored in source control. The authenticated /admin directory lists all
+campaigns and characters read-only.
 
 The RAG system and the standalone Narrative/NarrativeDirector module now run
 in parallel without conflict. The working copy of prisma/schema.prisma had
@@ -54,7 +61,7 @@ pipeline reachable through POST /api/narrative/turn, which still depends on
 its own NarrativeSession-scoped ledger and continues to function against the
 restored schema. A previously-fixed inventory-text leak in chat responses
 (stripInventoryLines) had also been reverted in the working tree; it was
-restored. Current verification: 126 tests pass across 36 files, TypeScript is
+restored. Current verification: 136 tests pass across 38 files, TypeScript is
 clean, and ESLint reports no warnings or errors. The Campaign chat route retries
 a failed stream start once, but does not switch to a fallback model.
 
@@ -88,7 +95,7 @@ and the Director restores it when rebuilding the session tracker. Director ticks
 count prior user/system campaign actions, not transcript rows, so multiple NPC
 bubbles do not accelerate the tension clock or cooldowns. The intensity-scaled
 refractory period therefore uses the intended seconds-per-action mapping. Added tracker restoration and Prisma
-writer tests. Current verification: 126 tests pass across 36 files; TypeScript,
+writer tests. Current verification: 136 tests pass across 38 files; TypeScript,
 Prisma validation, and ESLint are clean.
 
 1. PRODUCT OVERVIEW
@@ -113,7 +120,9 @@ The project uses:
 - Prisma 6 with Neon PostgreSQL for application persistence. The local SQLite
 	source database remains preserved at prisma/dev.db.
 - Auth.js / NextAuth v4 with the Prisma adapter, optional Google OAuth, and
-	username-only sign-in in all environments.
+	username-only sign-in in all environments. The custom sign-in UI reveals an
+	admin password input only for `iiluvmemo-admin`; admin access still requires
+	the private `ADMIN_PASSWORD` secret.
 - The official @google/genai SDK for player-facing campaign chat, session
 	initialization, retrieval embeddings, and image generation.
 - Gemini 3.5 Flash Lite is the primary text model; Gemini 3.1 Flash Lite is used
@@ -188,8 +197,7 @@ Available package scripts:
 - npm.cmd run build: create a production build.
 - npm.cmd run start: serve a production build.
 - npm.cmd run lint: run ESLint.
-
-There is no dedicated test script in package.json.
+- npm.cmd test: run the Vitest suite.
 
 3. AUTHENTICATION
 -----------------
@@ -209,10 +217,18 @@ Google OAuth is configured through Auth.js and the Prisma adapter:
 	identity verification: anyone can sign in as a known username and access that
 	user's campaigns. Use Google sign-in when an account needs verified ownership.
 
-The sign-in endpoint is /api/auth/signin. There is no email/password provider or
-password recovery flow. Google sign-in verifies the Google account; username-only
-sign-in has no credential linking or proof of identity and may reuse an existing
-account when its username is entered.
+- The custom Credentials sign-in page starts with one Username input and offers
+	`iiluvmemo-admin` as a username suggestion. Entering the exact username reveals
+	an animated password field; other usernames use the normal password-free path.
+	Admin authentication requires a non-empty configured `ADMIN_PASSWORD` before
+	that username is looked up or created. Only successful
+	password authentication receives a signed admin claim, which expires after
+	eight hours. Never grant admin from the username alone.
+
+The sign-in endpoint is /api/auth/signin. General password-based sign-in and
+password recovery are not implemented. Google sign-in verifies the Google
+account; ordinary username-only sign-in has no proof of identity and may reuse
+an existing account when its username is entered.
 
 The shared AccountControls client component displays the signed-in name, a
 sign-out button, and links to the front page, characters, lobby, and active
@@ -520,6 +536,7 @@ result but does not determine or reroll the local arithmetic.
 12. CURRENT ROUTE INVENTORY
 ---------------------------
 /                         Authenticated front-page campaign dashboard
+/admin                    Admin-only read-only directory of every campaign and character
 /active-campaigns         Active campaign list, continue/start, close/leave
 /api/auth/[...nextauth]   Auth.js GET/POST handler
 /api/artwork/portrait     Authenticated character portrait generation
@@ -562,13 +579,15 @@ Runtime prerequisites and limitations:
 
 Not implemented in the current source:
 - Live synchronization between separate browsers or live waiting-room updates.
-- Character editing and administrative game-master controls.
+- Global campaign and character mutation controls; /admin is read-only and
+	existing server-side host/member rules continue to govern writes and gameplay.
 - Automatic AI discovery and generation of monsters during encounter start;
   `/api/combat` accepts validated monster definitions for the encounter queue.
 - Persistent localized limb-trauma records, HP changes from narrative combat,
 	maps, spells, maintenance actions, and a full combat encounter engine.
-- Password-based authentication and account recovery. Username-only sign-in is
-	available in Production but does not prevent username impersonation.
+- General password-based authentication and account recovery. Regular
+	username-only sign-in remains unverified and can impersonate other usernames;
+	admin sign-in is separately password-gated.
 
 14. CONFIGURATION AND LOCAL RUNNING
 -----------------------------------
@@ -584,6 +603,11 @@ Required local configuration:
 - GEMINI_IMAGE_MODEL is optional and defaults in code to gemini-2.5-flash-image.
 - NEXTAUTH_URL and NEXTAUTH_SECRET should be configured for the local Auth.js
 	setup; do not put production credentials in source control.
+- ADMIN_USERNAME defaults to `iiluvmemo-admin`. Set a non-empty, private
+	ADMIN_PASSWORD in local `.env.local` and the Vercel Production environment to
+	enable admin sign-in. Choose a strong value. The username is offered
+	as a sign-in suggestion; the password field appears only when it is entered.
+	The password is never committed.
 - Register `/api/auth/callback/google` as an authorized redirect URI in the
   Google OAuth web client for localhost and the deployed domain.
 

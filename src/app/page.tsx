@@ -50,6 +50,7 @@ export default async function HomePage() {
         <section className="mt-8 flex flex-wrap gap-3 border-t border-slate-800 pt-6">
           <Link href="/characters" className="rounded-lg border border-slate-700 px-5 py-3 text-sm font-bold uppercase tracking-widest text-slate-200 hover:border-amber-300 hover:text-amber-200">Meet your characters</Link>
           <Link href="/lobby" className="rounded-lg bg-amber-300 px-5 py-3 text-sm font-bold uppercase tracking-widest text-slate-950 hover:bg-amber-200">Enter the lobby</Link>
+          {session.user.isAdmin ? <Link href="/admin" className="rounded-lg border border-emerald-300/60 px-5 py-3 text-sm font-bold uppercase tracking-widest text-emerald-200 hover:bg-emerald-300 hover:text-slate-950">Admin directory</Link> : null}
         </section>
       </div>
     </main>
