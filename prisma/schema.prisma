@@ -20,6 +20,7 @@ model User {
 	sessions         Session[]
 	hostedCampaigns  Campaign[]       @relation("CampaignHost")
 	characters       Character[]
+	sentMessages     Message[]         @relation("MessageSender")
 	narrativeSessions NarrativeSession[]
 }
 
@@ -135,9 +136,13 @@ model Message {
 	role        String
 	content     String
 	speakerName String?
+	senderUserId String?
 	timestamp   DateTime @default(now())
 	campaign_id String
 	campaign    Campaign @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+	sender      User?    @relation("MessageSender", fields: [senderUserId], references: [id], onDelete: SetNull)
+
+	@@index([campaign_id, senderUserId, timestamp])
 }
 
 model CampaignFact {

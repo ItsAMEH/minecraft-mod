@@ -3,7 +3,7 @@ import { getServerSession } from "next-auth";
 import { redirect } from "next/navigation";
 import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { normalizeStoredTranscriptMessages } from "@/lib/ai/transcript";
+import { normalizeStoredTranscriptMessages, selectRecentPlayerConversation } from "@/lib/ai/transcript";
 import SessionClient from "./SessionClient";
 
 type SessionPageProps = {
@@ -48,7 +48,7 @@ export default async function SessionPage({ searchParams }: SessionPageProps) {
 					currency: true,
 				},
 			},
-			messages: { orderBy: { timestamp: "asc" } },
+			messages: { orderBy: [{ timestamp: "asc" }, { id: "asc" }] },
 			encounterParticipants: { where: { isActive: true }, orderBy: { turnOrder: "asc" } },
 		},
 	});
@@ -90,15 +90,19 @@ export default async function SessionPage({ searchParams }: SessionPageProps) {
 				})),
 			}}
 			messages={normalizeStoredTranscriptMessages(
-				campaign.messages.map((entry) => ({
-					id: entry.id,
-					role: entry.role === "user" || entry.role === "ai" || entry.role === "npc" || entry.role === "system"
-						? entry.role
-						: "system",
-					content: entry.content,
-					speakerName: entry.speakerName,
-					timestamp: entry.timestamp.toISOString(),
-				})),
+				selectRecentPlayerConversation(
+					campaign.messages.map((entry) => ({
+						id: entry.id,
+						role: entry.role === "user" || entry.role === "ai" || entry.role === "npc" || entry.role === "system"
+							? entry.role
+							: "system",
+						content: entry.content,
+						speakerName: entry.speakerName,
+						senderUserId: entry.senderUserId,
+						timestamp: entry.timestamp.toISOString(),
+					})),
+					session.user.id,
+				),
 				[character.name],
 			)}
 		/>

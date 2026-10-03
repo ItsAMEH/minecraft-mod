@@ -49,6 +49,22 @@ export class TensionTracker {
 		this.#config = Object.freeze({ ...config });
 	}
 
+	/** Creates an independent tracker snapshot for event previews that must not consume cooldowns. */
+	clone(): TensionTracker {
+		const copy = new TensionTracker(this.#config);
+		for (const [eventId, readyAtSeconds] of this.#eventReadyAtSeconds) {
+			copy.#eventReadyAtSeconds.set(eventId, readyAtSeconds);
+		}
+		copy.#tension = this.#tension;
+		copy.#lowTension = this.#lowTension;
+		copy.#lowTensionSinceTick = this.#lowTensionSinceTick;
+		copy.#stateSinceTick = this.#stateSinceTick;
+		copy.#lastEventTick = this.#lastEventTick;
+		copy.#nextEligibleAtSeconds = this.#nextEligibleAtSeconds;
+		copy.#tickSeconds = this.#tickSeconds;
+		return copy;
+	}
+
 	/** @returns Current EWMA tension in [0, 1]. */
 	get tension(): number {
 		return this.#tension;
@@ -327,6 +343,20 @@ export class TensionTracker {
 		this.#lastEventTick = nowTick;
 		this.#lowTensionSinceTick = nowTick;
 		this.#nextEligibleAtSeconds = nextEligibleAtSeconds;
+	}
+
+	/** Commits a previously previewed event to the in-memory tracker after external persistence succeeds. */
+	recordTriggeredEvent(event: DynamicEvent, nowTick: number, tickSeconds: number): void {
+		this.#validateTick(nowTick);
+		this.#validateTickSeconds(tickSeconds);
+		const readyAtSeconds = nowTick * tickSeconds + event.cooldownSeconds;
+		if (!Number.isFinite(readyAtSeconds)) {
+			throw new RangeError("event cooldown readiness time must be finite");
+		}
+		this.#tickSeconds = tickSeconds;
+		this.#lastEventTick = nowTick;
+		this.#eventReadyAtSeconds.set(event.id, readyAtSeconds);
+		this.onEventResolved(nowTick, tickSeconds, event.baseIntensity);
 	}
 
 	/** Validates all inputs used by the hazard-rate formula. */

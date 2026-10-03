@@ -372,6 +372,7 @@ export class NarrativeDirector {
 		input: PlayerInput,
 		context: NarrativeContext,
 		evaluationContext: DynamicEventEvaluationContext = {},
+		options: { commit?: boolean } = {},
 	): Promise<DynamicEvent | null> {
 		const beginVersion = this.#ledger.version();
 		const session = await this.#repository.loadSession(input.sessionId);
@@ -381,9 +382,10 @@ export class NarrativeDirector {
 
 		const eventLevel = evaluationContext.level ?? session.level;
 		const activeFactIds = [...new Set(evaluationContext.activeFactIds ?? [])];
-		this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+		const tracker = options.commit === false ? this.#tracker.clone() : this.#tracker;
+		tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
 		const eligibleEvents = await this.#eventRegistry.eligible(eventLevel, context.tags, activeFactIds);
-		const triggeredEvent = this.#tracker.maybeTrigger(
+		const triggeredEvent = tracker.maybeTrigger(
 			input.tick,
 			session.notoriety,
 			eventLevel,
@@ -393,6 +395,9 @@ export class NarrativeDirector {
 		);
 		if (!triggeredEvent) {
 			return null;
+		}
+		if (options.commit === false) {
+			return triggeredEvent;
 		}
 
 		const transaction = new NarrativeTransaction({
@@ -414,6 +419,41 @@ export class NarrativeDirector {
 		await this.#ledger.commit(transaction);
 
 		return triggeredEvent;
+	}
+
+	/**
+	 * Commits tension and an optional previously previewed event after its caller's turn succeeds.
+	 * @param input Validated player turn identifying the session and tick.
+	 * @param context The same scene context used to preview the event.
+	 * @param event Event returned by evaluateDynamicEvent with commit disabled.
+	 */
+	async commitDynamicEventEvaluation(
+		input: PlayerInput,
+		context: NarrativeContext,
+		event: DynamicEvent | null,
+	): Promise<void> {
+		this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+		if (!event) {
+			return;
+		}
+		const beginVersion = this.#ledger.version();
+		const transaction = new NarrativeTransaction({
+			sessionId: input.sessionId,
+			beginVersion,
+			ledger: this.#ledger,
+			repository: this.#repository,
+			batch: { factsToPin: [], resolvedFactIds: [], ledgerEntries: [], turns: [] },
+			persist: async (writer) => {
+				const resolvedAtSeconds = input.tick * context.tickSeconds;
+				await writer.saveEventCooldown(input.sessionId, event, resolvedAtSeconds + event.cooldownSeconds);
+				await writer.saveGlobalEventCooldown(
+					input.sessionId,
+					resolvedAtSeconds + this.#config.tension.refractoryBaseSeconds * event.baseIntensity,
+				);
+			},
+			afterCommit: [() => this.#tracker.recordTriggeredEvent(event, input.tick, context.tickSeconds)],
+		});
+		await this.#ledger.commit(transaction);
 	}
 
 	/** Builds the current structured retrieval query from input and scene context. */

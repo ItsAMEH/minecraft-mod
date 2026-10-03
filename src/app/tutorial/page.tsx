@@ -46,12 +46,25 @@ export default async function TutorialPage() {
 					<section className="rounded-xl border border-slate-800 bg-slate-900/75 p-6 sm:p-8">
 						<p className="text-xs font-bold uppercase tracking-[0.22em] text-amber-300">03 · Speak freely</p>
 						<h2 className="mt-3 text-2xl font-semibold text-white">There are no A, B, or C buttons</h2>
-						<p className="mt-3 text-sm leading-6 text-slate-300">Type the action you actually want to attempt. You can negotiate, climb, lie, investigate, improvise, retreat, sing badly, or test whether the suspicious statue is load-bearing.</p>
-						<div className="mt-5 space-y-3 text-sm leading-6">
-							<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-slate-200"><span className="font-semibold text-amber-200">Action:</span> I circle the guardhouse and search for a second entrance without touching the gate.</p>
-							<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-slate-200"><span className="font-semibold text-amber-200">Thought:</span> <code className="text-amber-200">**That banner looks familiar.**</code></p>
-							<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-slate-200"><span className="font-semibold text-amber-200">Dialogue:</span> <code className="text-amber-200">&quot;We are looking for someone who passed this way.&quot;</code></p>
+						<p className="mt-3 text-sm leading-6 text-slate-300">Type the action you actually want to attempt. You can negotiate, climb, lie, investigate, improvise, retreat, sing badly, or test whether the suspicious statue is load-bearing. Use three fields to keep your intentions clear:</p>
+						<div className="mt-5 space-y-4">
+							<div>
+								<p className="text-xs font-bold uppercase tracking-[0.15em] text-amber-200 mb-2">Action</p>
+								<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-sm leading-6 text-slate-200">What your character <span className="text-amber-200 font-semibold">does</span> physically. Visible to everyone, including NPCs and the world.</p>
+								<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-sm leading-6 text-slate-200 mt-2"><span className="font-semibold text-amber-200">Example:</span> I circle the guardhouse and search for a second entrance without touching the gate.</p>
+							</div>
+							<div>
+								<p className="text-xs font-bold uppercase tracking-[0.15em] text-amber-200 mb-2">Private Thought</p>
+								<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-sm leading-6 text-slate-200">What your character thinks <span className="text-amber-200 font-semibold">privately</span>. Visible in the campaign story, but NPCs cannot hear it and will not use it against you.</p>
+								<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-sm leading-6 text-slate-200 mt-2"><span className="font-semibold text-amber-200">Example:</span> That banner looks familiar. This could be a trap.</p>
+							</div>
+							<div>
+								<p className="text-xs font-bold uppercase tracking-[0.15em] text-amber-200 mb-2">Dialogue</p>
+								<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-sm leading-6 text-slate-200">What your character <span className="text-amber-200 font-semibold">says aloud</span>. NPCs hear this, remember it, and may use it in conversation or later decisions.</p>
+								<p className="rounded-lg border border-slate-700 bg-slate-950/70 p-4 text-sm leading-6 text-slate-200 mt-2"><span className="font-semibold text-amber-200">Example:</span> We are looking for someone who passed this way.</p>
+							</div>
 						</div>
+						<p className="mt-4 text-xs text-slate-400 italic">Tip: Fill only what you need. Empty fields are fine. The system will remember exactly what you said and who heard it.</p>
 					</section>
 
 					<section className="rounded-xl border border-slate-800 bg-slate-900/75 p-6 sm:p-8">

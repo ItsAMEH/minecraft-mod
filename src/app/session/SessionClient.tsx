@@ -13,6 +13,10 @@ import {
 	calculateEffectiveAbilityScore,
 	readItemStatModifiers,
 } from "@/lib/engine/rules";
+import {
+	formatPlayerInputForDisplay,
+	serializePlayerInputTranscript,
+} from "@/lib/ai/playerInput";
 import { stripConditionMetadata } from "@/lib/ai/parser";
 import type { ParsedCharacterStatusFooter } from "@/lib/ai/parser";
 
@@ -195,7 +199,10 @@ export default function SessionClient({
 }: SessionClientProps) {
 	const [messages, setMessages] = useState(initialMessages);
 	const [message, setMessage] = useState("");
+	const [privateThought, setPrivateThought] = useState("");
+	const [spokenDialogue, setSpokenDialogue] = useState("");
 	const [isSending, setIsSending] = useState(false);
+	const [chatStatusMessage, setChatStatusMessage] = useState("The Dungeon Master is thinking...");
 	const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
 	const [isInitializing, setIsInitializing] = useState(true);
 	const [error, setError] = useState<string | null>(null);
@@ -208,6 +215,7 @@ export default function SessionClient({
 	const [clientInventoryState, setClientInventoryState] = useState<ClientInventoryState | null>(null);
 	const [currentCharacter, setCurrentCharacter] = useState(character);
 	const initializedCampaign = useRef<string | null>(null);
+	const chatRequestAbortController = useRef<AbortController | null>(null);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
 	const logEndRef = useRef<HTMLDivElement>(null);
 	const inventoryPropVersion = JSON.stringify({ items: character.inventoryItems, currency: character.currency });
@@ -226,6 +234,11 @@ export default function SessionClient({
 	const effectiveDexterity = calculateEffectiveAbilityScore(currentCharacter.dexterity, inventoryItems, "dexterity");
 	const effectiveArmorClass = calculateArmorClass(currentCharacter.armor_class, currentCharacter.dexterity, inventoryItems);
 	const shouldShowOpeningPlaceholder = isInitializing && !messages.some((entry) => entry.role === "ai" || entry.role === "npc");
+
+	useEffect(() => () => {
+		chatRequestAbortController.current?.abort();
+	}, [campaign.campaignId]);
+
 	/** Applies inventory/currency values returned from a server chat response. */
 	const updateInventory = useCallback((items: unknown, balance: unknown, status: unknown, stats?: unknown) => {
 		const nextItems = Array.isArray(items) ? (items as SessionInventoryItem[]) : inventoryItems;
@@ -263,7 +276,7 @@ export default function SessionClient({
 		}
 		initializedCampaign.current = campaign.campaignId;
 
-		/** Loads a first opening or returning-player recap once per campaign. */
+		/** Loads a first opening or the recap for an existing campaign. */
 		async function initializeSession() {
 			try {
 				const response = await fetch("/api/session/initialize", {
@@ -272,7 +285,7 @@ export default function SessionClient({
 					body: JSON.stringify({ campaignId: campaign.campaignId }),
 				});
 				const data = (await response.json()) as {
-					mode?: "opening" | "recap";
+					mode?: "opening" | "recap" | "ready";
 					text?: unknown;
 					summary?: unknown;
 					inventoryItems?: unknown;
@@ -295,6 +308,8 @@ export default function SessionClient({
 				} else if (data.mode === "recap" && typeof data.summary === "string") {
 					setRecap(data.summary);
 					updateInventory(undefined, undefined, data.characterStatus, data.characterStats);
+				} else if (data.mode === "ready") {
+					updateInventory(undefined, undefined, data.characterStatus, data.characterStats);
 				}
 				if (isParsedCharacterStatus(data.characterStatus)) {
 					setCharacterStatus(data.characterStatus);
@@ -310,36 +325,51 @@ export default function SessionClient({
 	}, [campaign.campaignId, updateInventory]);
 
 	/**
-	 * Sends free-form player text to the selected campaign's chat endpoint.
+	 * Sends explicitly classified player input to the selected campaign's chat endpoint.
 	 * @param event Form submission event.
 	 * @returns Promise resolved after AI response or error handling.
 	 * @sideEffects Optimistically updates the transcript and posts to /api/chat.
 	 */
 	async function handleSubmit(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
-		const text = message.trim();
-		if (!text || isSending) {
+		const playerInput = {
+			action: message.trim(),
+			thought: privateThought.trim(),
+			dialogue: spokenDialogue.trim(),
+		};
+		if ((!playerInput.action && !playerInput.thought && !playerInput.dialogue) || isSending) {
 			return;
 		}
+		const transcriptContent = serializePlayerInputTranscript(playerInput);
 
 		const optimisticMessage: SessionMessage = {
 			id: `pending-user-${Date.now()}`,
 			role: "user",
-			content: text,
+			content: transcriptContent,
 			timestamp: new Date().toISOString(),
 		};
 		setMessage("");
+		setPrivateThought("");
+		setSpokenDialogue("");
 		setError(null);
 		setStreamingMessageId(null);
+		setChatStatusMessage("The Dungeon Master is thinking...");
 		setMessages((current) => [...current, optimisticMessage]);
 		setIsSending(true);
 		let streamedMessageIdForRequest: string | null = null;
+		const abortController = new AbortController();
+		chatRequestAbortController.current = abortController;
 
 		try {
 			const response = await fetch("/api/chat", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ campaignId: campaign.campaignId, message: text }),
+				body: JSON.stringify({
+					campaignId: campaign.campaignId,
+					message: playerInput.action || playerInput.dialogue || playerInput.thought,
+					playerInput,
+				}),
+				signal: abortController.signal,
 			});
 			if (!response.ok) {
 				const data = (await response.json()) as { error?: unknown };
@@ -359,6 +389,14 @@ export default function SessionClient({
 			const applyEvent = (record: string) => {
 				const parsed = parseStreamEvent(record);
 				if (!parsed) {
+					return;
+				}
+
+				if (parsed.event === "status") {
+					const statusData = JSON.parse(parsed.data) as { message?: unknown };
+					if (typeof statusData.message === "string") {
+						setChatStatusMessage(statusData.message);
+					}
 					return;
 				}
 
@@ -445,6 +483,9 @@ export default function SessionClient({
 			setMessages((current) => current.filter((entry) => entry.id !== optimisticMessage.id && entry.id !== streamedMessageIdForRequest));
 			setError(requestError instanceof Error ? requestError.message : "The Dungeon Master could not answer.");
 		} finally {
+			if (chatRequestAbortController.current === abortController) {
+				chatRequestAbortController.current = null;
+			}
 			setIsSending(false);
 			setStreamingMessageId(null);
 		}
@@ -525,7 +566,9 @@ export default function SessionClient({
 
 							{messages.map((entry) => {
 								const isUser = entry.role === "user" || entry.role === "system";
-								const content = stripCharacterStatusFooter(entry.content);
+								const content = stripCharacterStatusFooter(
+									entry.role === "user" ? formatPlayerInputForDisplay(entry.content) : entry.content,
+								);
 								return (
 									<div key={entry.id} className={`flex items-end gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
 											{entry.role === "ai" ? <Image src="/dungeon-master.svg" alt="Dungeon Master" width={34} height={34} className="size-[34px] shrink-0 rounded-full border border-amber-200/30" /> : entry.role === "npc" ? <span aria-label={entry.speakerName ?? "Character"} className="flex size-[34px] shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-slate-800 text-xs font-bold text-amber-200">{(entry.speakerName ?? "?").slice(0, 1).toLocaleUpperCase()}</span> : null}
@@ -538,7 +581,7 @@ export default function SessionClient({
 								);
 							})}
 
-							{isSending && !streamingMessageId ? <div className="flex justify-start"><div className="rounded-2xl rounded-bl-sm border border-slate-700 bg-slate-900 px-4 py-3 text-sm text-slate-400">The Dungeon Master is thinking...</div></div> : null}
+							{isSending && !streamingMessageId ? <div className="flex justify-start"><div className="rounded-2xl rounded-bl-sm border border-slate-700 bg-slate-900 px-4 py-3 text-sm text-slate-400">{chatStatusMessage}</div></div> : null}
 							<div ref={logEndRef} />
 						</div>
 					</div>
@@ -565,20 +608,57 @@ export default function SessionClient({
 					</div>
 
 					<div className="border-t border-slate-800 bg-slate-900/80 p-4 sm:p-6">
-						<form onSubmit={handleSubmit} className="mx-auto flex max-w-3xl gap-3">
-							<label htmlFor="message" className="sr-only">What does your party do?</label>
-							<textarea
-								id="message"
-								ref={messageInputRef}
-								value={message}
-								onChange={(event) => setMessage(event.target.value)}
-								onKeyDown={handleMessageKeyDown}
-								disabled={isSending}
-								rows={1}
-								placeholder="What does your party do?"
-								className="min-h-12 max-h-48 min-w-0 flex-1 resize-none overflow-y-hidden rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-sm leading-6 text-white outline-none placeholder:text-slate-600 focus:border-amber-300 disabled:opacity-60"
-							/>
-							<button type="submit" disabled={isSending || !message.trim()} className="rounded-lg bg-amber-300 px-5 py-3 text-xs font-bold uppercase tracking-widest text-slate-950 hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-50">Send</button>
+						<form onSubmit={handleSubmit} className="mx-auto flex max-w-3xl flex-col gap-3">
+							<label htmlFor="message" className="text-xs font-semibold uppercase tracking-wider text-slate-400">Action</label>
+							<div className="overflow-hidden rounded-lg border border-slate-700 bg-slate-950 focus-within:border-amber-300">
+								<textarea
+									id="message"
+									ref={messageInputRef}
+									value={message}
+									onChange={(event) => setMessage(event.target.value)}
+									onKeyDown={handleMessageKeyDown}
+									disabled={isSending}
+									rows={1}
+									placeholder="What does your character do?"
+									className="min-h-12 max-h-48 w-full resize-none overflow-y-hidden bg-transparent px-4 py-3 text-sm leading-6 text-white outline-none placeholder:text-slate-600 disabled:opacity-60"
+								/>
+								<details className="border-t border-slate-800 bg-slate-950/60">
+									<summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-amber-200">Add private thought or spoken dialogue</summary>
+									<div className="grid gap-3 px-3 pb-3 pt-1">
+										<label htmlFor="private-thought" className="text-xs font-semibold uppercase tracking-wider text-slate-400">Private thought</label>
+										<textarea
+											id="private-thought"
+											value={privateThought}
+											onChange={(event) => setPrivateThought(event.target.value)}
+											onKeyDown={handleMessageKeyDown}
+											disabled={isSending}
+											rows={2}
+											placeholder="What is your character thinking? This is in-world private, but visible in the campaign transcript."
+											className="min-h-16 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-sm leading-6 text-white outline-none placeholder:text-slate-600 focus:border-amber-300 disabled:opacity-60"
+										/>
+										<label htmlFor="spoken-dialogue" className="text-xs font-semibold uppercase tracking-wider text-slate-400">Spoken dialogue</label>
+										<textarea
+											id="spoken-dialogue"
+											value={spokenDialogue}
+											onChange={(event) => setSpokenDialogue(event.target.value)}
+											onKeyDown={handleMessageKeyDown}
+											disabled={isSending}
+											rows={2}
+											placeholder="What does your character say aloud?"
+											className="min-h-16 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-sm leading-6 text-white outline-none placeholder:text-slate-600 focus:border-amber-300 disabled:opacity-60"
+										/>
+									</div>
+								</details>
+							</div>
+							<div className="flex justify-end">
+								<button
+									type="submit"
+									disabled={isSending || (!message.trim() && !privateThought.trim() && !spokenDialogue.trim())}
+									className="rounded-lg bg-amber-300 px-5 py-3 text-xs font-bold uppercase tracking-widest text-slate-950 hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
+								>
+									Send
+								</button>
+							</div>
 						</form>
 						{error ? <p className="mx-auto mt-3 max-w-3xl text-sm text-red-300" role="alert">{error}</p> : null}
 					</div>

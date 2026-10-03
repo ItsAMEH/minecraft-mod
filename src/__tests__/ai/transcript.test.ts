@@ -1,6 +1,6 @@
 // src/__tests__/ai/transcript.test.ts
 import { describe, expect, it } from "vitest";
-import { normalizeStoredTranscriptMessages, parseTranscriptSegments } from "@/lib/ai/transcript";
+import { normalizeStoredTranscriptMessages, parseTranscriptSegments, selectRecentPlayerConversation } from "@/lib/ai/transcript";
 
 describe("parseTranscriptSegments", () => {
 	it("separates tagged NPC speech from narrator prose", () => {
@@ -100,5 +100,50 @@ describe("parseTranscriptSegments", () => {
 			{ id: "npc-bad", role: "npc", speakerName: "Lirael", content: "I'm glad you slept well, Rin.", timestamp: "2" },
 			{ id: "dm-echo", role: "ai", content: "You say, I slept great!", timestamp: "3" },
 		]);
+	});
+});
+
+describe("selectRecentPlayerConversation", () => {
+	const message = (id: string, role: string, senderUserId: string | null, content: string) => ({
+		id,
+		role,
+		senderUserId,
+		content,
+		timestamp: id,
+	});
+
+	it("selects the viewer's latest action and all AI/NPC replies before the next player action", () => {
+		const messages = [
+			message("1", "user", "PLAYER_A", "Older A action"),
+			message("2", "ai", null, "Older response"),
+			message("3", "user", "PLAYER_B", "Other player's action"),
+			message("4", "user", "PLAYER_A", "Latest A action"),
+			message("5", "ai", null, "Narrator reply"),
+			message("6", "npc", null, "NPC reply"),
+			message("7", "system", "PLAYER_B", "Other player's next turn"),
+			message("8", "ai", null, "Other player's response"),
+		];
+
+		expect(selectRecentPlayerConversation(messages, "PLAYER_A")).toEqual(messages.slice(3, 6));
+	});
+
+	it("uses the latest unowned legacy action when the player has no tagged messages", () => {
+		const messages = [
+			message("1", "user", null, "Legacy action"),
+			message("2", "ai", null, "Legacy response"),
+			message("3", "user", "PLAYER_B", "Another player's new action"),
+			message("4", "ai", null, "Another player's response"),
+		];
+
+		expect(selectRecentPlayerConversation(messages, "PLAYER_A")).toEqual(messages.slice(0, 2));
+	});
+
+	it("shows a campaign's latest opening response when no player action exists", () => {
+		const messages = [
+			message("1", "ai", null, "Opening narration"),
+			message("2", "npc", null, "Opening NPC line"),
+		];
+
+		expect(selectRecentPlayerConversation(messages, "PLAYER_A")).toEqual(messages);
 	});
 });

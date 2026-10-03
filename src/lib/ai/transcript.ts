@@ -116,6 +116,7 @@ export interface StoredTranscriptMessage {
 	role: string;
 	content: string;
 	speakerName?: string | null;
+	senderUserId?: string | null;
 	timestamp: string;
 }
 
@@ -126,6 +127,66 @@ export type NormalizedTranscriptRole = "user" | "ai" | "npc" | "system";
 export type NormalizedStoredTranscriptMessage = Omit<StoredTranscriptMessage, "role"> & {
 	role: NormalizedTranscriptRole;
 };
+
+/**
+ * Selects one player's latest action and its complete AI/NPC response for reconnect display.
+ * @param messages Complete campaign transcript ordered oldest first.
+ * @param userId Authenticated player whose recent exchange should be visible.
+ * @returns The latest owned action and its following AI/NPC messages; legacy unowned rows are used as fallback.
+ * @sideEffects None; does not mutate stored history.
+ */
+export function selectRecentPlayerConversation(
+	messages: readonly StoredTranscriptMessage[],
+	userId: string,
+): StoredTranscriptMessage[] {
+	const isPlayerAction = (message: StoredTranscriptMessage) => message.role === "user" || message.role === "system";
+	let actionIndex = -1;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		if (isPlayerAction(messages[index]) && messages[index].senderUserId === userId) {
+			actionIndex = index;
+			break;
+		}
+	}
+
+	if (actionIndex < 0) {
+		for (let index = messages.length - 1; index >= 0; index -= 1) {
+			if (isPlayerAction(messages[index]) && !messages[index].senderUserId) {
+				actionIndex = index;
+				break;
+			}
+		}
+	}
+
+	if (actionIndex >= 0) {
+		let endIndex = messages.length;
+		for (let index = actionIndex + 1; index < messages.length; index += 1) {
+			if (isPlayerAction(messages[index])) {
+				endIndex = index;
+				break;
+			}
+		}
+		return messages.slice(actionIndex, endIndex).filter((message, index) =>
+			index === 0 || message.role === "ai" || message.role === "npc",
+		);
+	}
+
+	let responseEnd = -1;
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		if (messages[index].role === "ai" || messages[index].role === "npc") {
+			responseEnd = index + 1;
+			break;
+		}
+	}
+	if (responseEnd < 0) {
+		return [];
+	}
+
+	let responseStart = responseEnd - 1;
+	while (responseStart > 0 && (messages[responseStart - 1].role === "ai" || messages[responseStart - 1].role === "npc")) {
+		responseStart -= 1;
+	}
+	return messages.slice(responseStart, responseEnd);
+}
 
 /**
  * Repairs legacy NPC rows with pronoun labels without mutating stored campaign history.

@@ -4,17 +4,28 @@ import { GoogleGenAI } from "@google/genai";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
-import { parseLootResponse, starterEquipmentSlots, type LootAward } from "@/lib/ai/loot";
-import { parseCampaignMemory } from "@/lib/ai/memory";
-import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionMetadata } from "@/lib/ai/parser";
+import { starterEquipmentSlots, type LootAward } from "@/lib/ai/loot";
+import { stripConditionMetadata } from "@/lib/ai/parser";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
 import { extractCharacterStatOverrides } from "@/lib/ai/characterOverrides";
 import { generateGeminiContentWithFallback } from "@/lib/ai/gemini";
 import { classifyGeminiError } from "@/lib/ai/providerErrors";
+import {
+	parseStructuredChatResponse,
+	structuredCampaignResponseInstruction,
+	structuredChatResponseJsonSchema,
+	toStructuredLootAwards,
+} from "@/lib/ai/structuredChatResponse";
 import { prisma, prismaUnpooled } from "@/lib/prisma";
 
-type InitializeRequest = { campaignId?: unknown };
+type InitializeRequest = { campaignId?: unknown; skipRecap?: unknown };
+
+function renderNarrativeSegments(segments: Array<{ type: "narration" | "npc"; speakerName: string; text: string }>): string {
+	return segments
+		.map((segment) => segment.type === "npc" ? `**${segment.speakerName}:** ${segment.text}` : segment.text)
+		.join("\n\n");
+}
 
 /**
  * Generates a single opening message for a new campaign or recap for a returning player.
@@ -101,6 +112,9 @@ export async function POST(request: Request): Promise<NextResponse> {
 			}
 			: null;
 		const hasOpening = campaign.messages.some((entry) => entry.role === "ai" || entry.role === "npc");
+		if (hasOpening && body.skipRecap === true) {
+			return NextResponse.json({ mode: "ready", characterStatus: null, characterStats });
+		}
 		if (hasOpening && campaign.memorySummary?.trim()) {
 			return NextResponse.json({ mode: "recap", summary: campaign.memorySummary, characterStatus: null, characterStats });
 		}
@@ -130,34 +144,38 @@ export async function POST(request: Request): Promise<NextResponse> {
 				? campaign.characters.filter((character) => character.inventoryItems.length === 0)
 				: [];
 			const starterGearInstruction = charactersNeedingStarterGear.length > 0
-				? `\n\nSTARTER GEAR AND MONEY ARE REQUIRED ON THIS FIRST TURN. Generate exactly one modest, personalized item for each equipment slot (${starterEquipmentSlots.join(", ")}) for each of these characters whose inventory is empty: ${charactersNeedingStarterGear.map((character) => `${character.name} (character creation concept: ${character.description?.trim() || "none provided"}; class: ${character.class}; plot and story context: ${plot || "none provided"})`).join("; ")}. Treat concrete possessions, needs, affiliations, setting details, and constraints established in the player-authored plot/story as authoritative even when they were not mentioned during character creation. Cover every listed slot exactly once per character. Use a practical weapon in main_hand, a shield or off-hand tool in off_hand, protective body gear in body, and fitting modest head, hand, foot, and accessory items. Every item JSON entry MUST include the exact characterName, slot, type, positive quantity, condition "new", durability 100, and isEquipped:true. Also award one plot-contextual starting currency entry for each character, using exact characterName and a reasonable denomination/amount based on the campaign's setting, plot, social position, and immediate circumstances. Do not award generic identical kits or arbitrary wealth. Use the character creation concept together with the campaign plot/story, class, and actual roster stats; plot-established item details take precedence when they conflict. Include all starter items and currency in a loot-json block after the Character Status footer. Never put currency in the Character Status footer.`
+				? `\n\nSTARTER GEAR AND MONEY ARE REQUIRED ON THIS FIRST TURN. Generate exactly one modest, personalized item for each equipment slot (${starterEquipmentSlots.join(", ")}) for each of these characters whose inventory is empty: ${charactersNeedingStarterGear.map((character) => `${character.name} (character creation concept: ${character.description?.trim() || "none provided"}; class: ${character.class}; plot and story context: ${plot || "none provided"})`).join("; ")}. Treat concrete possessions, needs, affiliations, setting details, and constraints established in the player-authored plot/story as authoritative even when they were not mentioned during character creation. Cover every listed slot exactly once per character. Use a practical weapon in main_hand, a shield or off-hand tool in off_hand, protective body gear in body, and fitting modest head, hand, foot, and accessory items. Every item must include the exact characterName, slot, type, positive quantity, and isEquipped:true. Also award one plot-contextual starting currency entry for each character, using exact characterName and a reasonable denomination/amount based on the campaign's setting, plot, social position, and immediate circumstances. Do not award generic identical kits or arbitrary wealth. Use the character creation concept together with the campaign plot/story, class, and actual roster stats; plot-established item details take precedence when they conflict. Put all starter items and currency only in loot.items and loot.currency.`
 				: "";
 			const plotInstruction = plot
 				? " The complete player-authored context/story in Active Campaign Context is authoritative. Continue directly from the final event, location, and unresolved action in that story, preserving its established characters, conflicts, stakes, factions, relationships, and constraints. Do not restart, replace, summarize, or merely restate the story; dramatize what happens next as an immediate playable situation."
-				: " If no player plot premise exists, create an original opening conflict appropriate to the chosen setting and genre.";
-			const openingSystemInstruction = `${systemInstruction}${starterGearInstruction}\n\nThis is the first story response. Introduce yourself as the Dungeon Master, welcome the players to this platform's persistent role-playing game, explain that they control their characters through open-ended typed actions, and then begin the campaign.${plotInstruction} Do not ask the players to repeat setting, character concept, plot, or stats already provided by the platform.`;
+				: " No player-authored plot premise exists: create a distinctive, highly original opening for this campaign. Choose a fresh combination of location, immediate disruption, stakes, and NPC dynamics that fits the setting, genre, and character concept; avoid stock or repeatedly used hooks such as a wounded courier chased by thugs unless specifically established by player input. Give the player a consequential, playable situation without dumping the whole plot.";
+			const openingSystemInstruction = `${systemInstruction}${starterGearInstruction}\n\nThis is the first story response. Introduce yourself as the Dungeon Master, welcome the players to this platform's persistent role-playing game, explain that they control their characters through open-ended typed actions, and then begin the campaign.${plotInstruction} Do not ask the players to repeat setting, character concept, plot, or stats already provided by the platform.\n\n${structuredCampaignResponseInstruction}`;
 			const openingRequest = plot
 				? `Introduce yourself as the Dungeon Master and introduce the game, then continue from the last part of the complete player-authored context/story. Use its final unresolved moment as the starting point, use the exact character concepts and authoritative roster stats, and invite the players to act.`
 				: campaign.current_setting
 					? `Introduce yourself as the Dungeon Master and introduce the game, then open the campaign in ${campaign.current_setting}. Establish its first immediate conflict or decision, use the exact character concepts and roster stats, and invite the players to act.`
 					: "Introduce yourself as the Dungeon Master and introduce this persistent open-ended role-playing game. Welcome the party, then ask them to choose their preferred world setting before establishing the world or immediate scene. Acknowledge that character concepts and starting stats are already supplied by the platform.";
-			const openingRequestWithLoot = `${openingRequest}${charactersNeedingStarterGear.length > 0 ? " Award and encode the required individualized starter gear in the loot-json block." : ""}`;
+			const openingRequestWithLoot = `${openingRequest}${charactersNeedingStarterGear.length > 0 ? " Award the required individualized starter gear in loot.items and loot.currency." : ""}`;
 			const response = await generateGeminiContentWithFallback(gemini, {
 				contents: [{
 					role: "user",
 					parts: [{ text: openingRequestWithLoot }],
 				}],
-				// buildSystemPrompt returns BASE_SYSTEM_PROMPT plus roster/context; this opening-specific instruction also requires tailored starting gear.
-				config: { systemInstruction: openingSystemInstruction },
+				// Use the same constrained contract as chat so only validated narrative is exposed to players.
+				config: {
+					systemInstruction: openingSystemInstruction,
+					responseMimeType: "application/json",
+					responseJsonSchema: structuredChatResponseJsonSchema,
+				},
 			});
 			const generatedText = response.text?.trim();
 
 			if (!generatedText) {
 				return NextResponse.json({ error: "The Dungeon Master returned an empty opening." }, { status: 502 });
 			}
-			const memoryResult = parseCampaignMemory(generatedText);
-			const openingLoot = parseLootResponse(memoryResult.narrative);
-			let starterAwards = openingLoot.awards;
+			const openingResponse = parseStructuredChatResponse(generatedText);
+			const openingText = renderNarrativeSegments(openingResponse.segments);
+			let starterAwards = toStructuredLootAwards(openingResponse);
 			const hasStarterSet = (characterName: string, awards: LootAward[]) => {
 				const slots = new Set(awards
 					.filter((award) => award.kind === "item" && award.characterName?.toLocaleLowerCase() === characterName.toLocaleLowerCase())
@@ -176,13 +194,19 @@ export async function POST(request: Request): Promise<NextResponse> {
 					contents: [{
 						role: "user",
 						parts: [{
-							text: `The opening response did not contain complete body-part coverage and contextual money. Return only one valid loot-json fenced block with exactly one modest item in each slot (${starterEquipmentSlots.join(", ")}) and one plot-contextual currency award for each character. Every item must have characterName exactly as written, its slot, isEquipped:true, condition "new", and durability 100. Every currency award must have characterName exactly as written and a reasonable amount based on the campaign plot. Use plot-established possessions, needs, affiliations, and constraints when choosing item names and types, even when the character creation concept is empty or different. Do not include prose. Missing profiles: ${missingStarterCharacters.map((character) => `${character.name}: concept=${character.description?.trim() || "none provided"}; plot/story=${plot || "none provided"}; class=${character.class}; STR=${character.strength}; DEX=${character.dexterity}; CON=${character.constitution}; INT=${character.intelligence}; WIS=${character.wisdom}; CHA=${character.charisma}`).join(" | ")}`,
+							text: `The opening response did not contain complete body-part coverage and contextual money. Return a complete valid JSON response matching the supplied schema. Keep story to one brief narration segment; put the missing items and currency only in loot.items and loot.currency. Include exactly one modest item in each required missing slot (${starterEquipmentSlots.join(", ")}) and one plot-contextual currency award for each character listed below. Every item must include characterName exactly as written, its slot, a positive quantity, and isEquipped:true. Every currency award must use characterName exactly as written and a reasonable amount based on the campaign plot. Use plot-established possessions, needs, affiliations, and constraints when choosing item names and types, even when the character creation concept is empty or different. Missing profiles: ${missingStarterCharacters.map((character) => `${character.name}: concept=${character.description?.trim() || "none provided"}; plot/story=${plot || "none provided"}; class=${character.class}; STR=${character.strength}; DEX=${character.dexterity}; CON=${character.constitution}; INT=${character.intelligence}; WIS=${character.wisdom}; CHA=${character.charisma}`).join(" | ")}`,
 						}],
 					}],
-					config: { systemInstruction: `${systemInstruction}${starterGearInstruction}` },
+					config: {
+						systemInstruction: `${systemInstruction}${starterGearInstruction}\n\n${structuredCampaignResponseInstruction}`,
+						responseMimeType: "application/json",
+						responseJsonSchema: structuredChatResponseJsonSchema,
+					},
 				});
 				const retryText = retry.text?.trim() ?? "";
-				starterAwards = [...starterAwards, ...parseLootResponse(retryText).awards];
+				if (retryText) {
+					starterAwards = [...starterAwards, ...toStructuredLootAwards(parseStructuredChatResponse(retryText))];
+				}
 				missingStarterCharacters = charactersNeedingStarterGear.filter(
 					(character) => !hasStarterSet(character.name, starterAwards) || !hasStarterCurrency(character.name, starterAwards),
 				);
@@ -201,12 +225,12 @@ export async function POST(request: Request): Promise<NextResponse> {
 				const slot = award.slot ?? (award.type === "WEAPON" ? "main_hand" : award.type === "ARMOR" ? shield ? "off_hand" : "body" : null);
 				return { ...award, slot, isEquipped: Boolean(slot) };
 			});
-			const characterStatus = parseCharacterStatusFooter(openingLoot.narrative);
-			const text = stripConditionMetadata(stripCharacterStatusFooter(openingLoot.narrative));
+			const characterStatus = openingResponse.characterStatus;
+			const text = stripConditionMetadata(openingText);
 			const updatedCharacter = await prismaUnpooled.$transaction(async (transaction) => {
 				await transaction.message.create({ data: { role: "ai", content: text, campaign_id: campaign.id } });
-				if (memoryResult.summary) {
-					await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: memoryResult.summary, memoryUpdatedAt: new Date() } });
+				if (openingResponse.campaignMemory.trim()) {
+					await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: openingResponse.campaignMemory.trim(), memoryUpdatedAt: new Date() } });
 				}
 				// Commit the opening and every named starter award together so a campaign cannot start with partial loadouts.
 				await persistLootAwards(
@@ -242,17 +266,18 @@ export async function POST(request: Request): Promise<NextResponse> {
 			}],
 			config: {
 				// Keep the same complete campaign system prompt for recap calls, then specialize the current task.
-				systemInstruction: `${systemInstruction}\n\nFor this invocation, summarize the party, recent plot, current threats, unresolved objectives, and immediate situation accurately and concisely. Do not invent facts. Finish with the required Character Status footer using the current roster values.`,
+				systemInstruction: `${systemInstruction}\n\nFor this invocation, summarize the party, recent plot, current threats, unresolved objectives, and immediate situation accurately and concisely. Do not invent facts.\n\n${structuredCampaignResponseInstruction}`,
+				responseMimeType: "application/json",
+				responseJsonSchema: structuredChatResponseJsonSchema,
 			},
 		});
 
-		const recapMemory = parseCampaignMemory(response.text?.trim() ?? "");
-		if (recapMemory.summary) {
-			await prisma.campaign.update({ where: { id: campaign.id }, data: { memorySummary: recapMemory.summary, memoryUpdatedAt: new Date() } });
+		const recapResponse = parseStructuredChatResponse(response.text?.trim() ?? "");
+		if (recapResponse.campaignMemory.trim()) {
+			await prisma.campaign.update({ where: { id: campaign.id }, data: { memorySummary: recapResponse.campaignMemory.trim(), memoryUpdatedAt: new Date() } });
 		}
-		const generatedSummary = recapMemory.narrative || "No recap is available yet.";
-		const characterStatus = parseCharacterStatusFooter(generatedSummary);
-		const summary = stripConditionMetadata(stripCharacterStatusFooter(generatedSummary));
+		const characterStatus = recapResponse.characterStatus;
+		const summary = stripConditionMetadata(renderNarrativeSegments(recapResponse.segments)) || "No recap is available yet.";
 		return NextResponse.json({ mode: "recap", summary, characterStatus, characterStats });
 	} catch (error) {
 		console.error("Session initialization failed:", error);

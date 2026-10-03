@@ -2,6 +2,7 @@
 "use client";
 
 import { useState, type SyntheticEvent } from "react";
+import { formatPlayerInputForDisplay } from "@/lib/ai/playerInput";
 
 type ConversationMessage = {
 	id: string;
@@ -79,7 +80,9 @@ export default function CampaignConversation({ campaignId, messageCount }: Campa
 										{new Date(message.timestamp).toLocaleString()}
 									</time>
 								</div>
-								<p className="whitespace-pre-wrap break-words text-sm leading-6 text-slate-300">{message.content}</p>
+								<p className="whitespace-pre-wrap break-words text-sm leading-6 text-slate-300">
+									{message.role === "user" ? formatPlayerInputForDisplay(message.content) : message.content}
+								</p>
 							</li>
 						))}
 					</ol>

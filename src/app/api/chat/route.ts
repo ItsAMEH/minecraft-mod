@@ -4,74 +4,112 @@ import { getServerSession } from "next-auth";
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { authOptions } from "@/lib/auth";
-import { generateGeminiContentStreamWithFallback } from "@/lib/ai/gemini";
-import { parseFactLedger } from "@/lib/ai/facts";
-import { parseLootResponse } from "@/lib/ai/loot";
-import { parseCampaignMemory } from "@/lib/ai/memory";
+import { generateGeminiContentWithFallback } from "@/lib/ai/gemini";
+import {
+	InvalidStructuredChatResponseError,
+	parseStructuredChatResponse,
+	structuredCampaignResponseInstruction,
+	structuredChatResponseJsonSchema,
+	toStructuredLootAwards,
+} from "@/lib/ai/structuredChatResponse";
 import { retrieveRelevantFacts, retrieveRelevantHistory, type RetrievableFact } from "@/lib/ai/memoryRetrieval";
-import { parseCharacterStatusFooter, stripCharacterStatusFooter, stripConditionMetadata, stripInventoryLines } from "@/lib/ai/parser";
-import { normalizeStoredTranscriptMessages, parseTranscriptSegments } from "@/lib/ai/transcript";
+import { normalizeStoredTranscriptMessages } from "@/lib/ai/transcript";
 import { embedCampaignFacts, persistCampaignFacts } from "@/lib/ai/persistFacts";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
-import { classifyGeminiError } from "@/lib/ai/providerErrors";
+import { classifyGeminiError, isGeminiNonRetryableError } from "@/lib/ai/providerErrors";
+import {
+	getPublicPlayerInput,
+	normalizePlayerInputTranscript,
+	parsePlayerInputParts,
+	serializePlayerInputTranscript,
+	type PlayerInputParts,
+} from "@/lib/ai/playerInput";
 import type { EncounterState } from "@/lib/engine/rules";
+import type { DynamicEvent } from "@/lib/narrative/events/registry";
 import { prisma, prismaUnpooled } from "@/lib/prisma";
 import { getDirector } from "@/lib/narrative/server/container";
+
+export const maxDuration = 300;
 
 type ChatRequest = {
 	campaignId?: unknown;
 	message?: unknown;
+	playerInput?: unknown;
 	role?: unknown;
 };
 
-const streamMarkers = ["```loot-json", "```campaign-memory", "**Character Status**", "---\n**Character Status**", "---\r\n**Character Status**", "[[NPC_DIALOGUE:", "[NPC Dialogue:"];
-const staleRequestTimeoutMs = 120_000;
+const staleRequestTimeoutMs = 300_000;
+const requestLeaseRefreshIntervalMs = 30_000;
+const retryBaseDelayMs = 250;
+const retryMaxDelayMs = 30_000;
 /** Assumed real seconds per campaign turn, feeding the Narrative Director's tension clock. */
 const NARRATIVE_TICK_SECONDS = 60;
 /** Raw tension sample (0-1) supplied to the Director while the campaign is in combat. */
 const COMBAT_RAW_TENSION = 0.8;
 /** Raw tension sample (0-1) supplied to the Director outside of combat. */
 const DEFAULT_RAW_TENSION = 0.3;
+const invalidStructuredNpcLabelPattern = /^(?:you|player(?: character)?|narrator|dm|dungeon master|i|we|he|she|they|me|him|her|us|them)(?:['’](?:m|ll|ve|d|re))?$/iu;
 
-/** Extracts quoted spoken dialogue from a player's open-ended action. */
-function extractPlayerDialogue(message: string): string[] {
-	return [...message.matchAll(/"([^"\r\n]+)"/g)].map((match) => match[1].trim()).filter(Boolean);
+/** Rejects placeholders and pronouns without applying legacy prose-attribution heuristics to explicit names. */
+function isValidStructuredNpcLabel(name: string, playerNames: ReadonlySet<string>): boolean {
+	const normalized = name.trim().toLocaleLowerCase();
+	return normalized.length > 0
+		&& !invalidStructuredNpcLabelPattern.test(normalized)
+		&& !/[\r\n\p{Cc}]/u.test(normalized)
+		&& !playerNames.has(normalized);
 }
 
-/** Extracts internal thought markers without treating them as spoken dialogue. */
-function extractPlayerThoughts(message: string): string[] {
-	return [...message.matchAll(/\*{1,2}([^*\r\n]+)\*{1,2}/g)].map((match) => match[1].trim()).filter(Boolean);
+class ChatRequestAbortedError extends Error {
+	constructor() {
+		super("The chat request was cancelled.");
+		this.name = "ChatRequestAbortedError";
+	}
 }
 
-/**
- * Returns the narrative prefix that is safe to send before the final structured
- * loot block or Character Status footer can be identified.
- * @param text Complete model text received so far.
- * @param final Whether the model has finished and the complete text is available.
- * @returns Safe character count for the streamed narrative prefix.
- */
-function getStreamableLength(text: string, final: boolean): number {
-	if (final) {
-		return text.length;
+class CampaignRequestLeaseLostError extends Error {
+	constructor() {
+		super("The campaign response lease was lost before persistence.");
+		this.name = "CampaignRequestLeaseLostError";
 	}
+}
 
-	const markerIndex = streamMarkers
-		.map((marker) => text.indexOf(marker))
-		.filter((index) => index >= 0)
-		.sort((left, right) => left - right)[0];
-	if (markerIndex !== undefined) {
-		return markerIndex;
+function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) {
+		return Promise.reject(new ChatRequestAbortedError());
 	}
+	return new Promise((resolve, reject) => {
+		const timeout = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, delayMs);
+		const onAbort = () => {
+			clearTimeout(timeout);
+			signal.removeEventListener("abort", onAbort);
+			reject(new ChatRequestAbortedError());
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
 
-	// Hold only a possible split marker suffix; this lets normal narrative tokens through immediately.
-	for (let length = Math.min(Math.max(...streamMarkers.map((marker) => marker.length)) - 1, text.length); length > 0; length -= 1) {
-		const suffix = text.slice(-length);
-		if (streamMarkers.some((marker) => marker.startsWith(suffix))) {
-			return text.length - length;
-		}
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		return Promise.reject(new ChatRequestAbortedError());
 	}
-	return text.length;
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			signal.removeEventListener("abort", onAbort);
+			reject(new ChatRequestAbortedError());
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then((value) => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(value);
+		}, (error: unknown) => {
+			signal.removeEventListener("abort", onAbort);
+			reject(error);
+		});
+	});
 }
 
 /** Writes one server-sent event using JSON data for chunk-safe client parsing. */
@@ -92,6 +130,8 @@ function buildChatHistory(
 		const role = entry.role === "ai" || entry.role === "npc" ? "assistant" : "user";
 		const text = entry.role === "system"
 			? `[Authoritative System Action]\n${entry.content}`
+			: entry.role === "user"
+				? normalizePlayerInputTranscript(entry.content)
 			: entry.role === "npc" && entry.speakerName
 				? `NPC ${entry.speakerName}: ${entry.content}`
 				: entry.content;
@@ -140,7 +180,7 @@ async function runNarrativeDirectorTurn(
 	encounterState: EncounterState,
 	retrievedEntities: string[],
 	retrievedFactIds: string[],
-): Promise<string | null> {
+): Promise<{ promptFragment: string | null; commit: () => Promise<void> } | null> {
 	if (!campaign.hostId) {
 		return null;
 	}
@@ -152,29 +192,42 @@ async function runNarrativeDirectorTurn(
 			await prisma.campaign.update({ where: { id: campaign.id }, data: { narrativeSessionId } });
 		}
 		const director = await getDirector(narrativeSessionId, campaign.hostId);
-		const triggeredEvent = await director.evaluateDynamicEvent(
-			{
-				sessionId: narrativeSessionId,
-				type: "WRITTEN_NARRATIVE",
-				rawText: playerMessage,
-				tick: campaign.messages.filter((message) => message.role === "user" || message.role === "system").length,
-			},
-			{
-				tickSeconds: NARRATIVE_TICK_SECONDS,
-				rawTension: encounterState === "IN_COMBAT" ? COMBAT_RAW_TENSION : DEFAULT_RAW_TENSION,
-				entities: [...new Set([...campaign.characters.map((character) => character.name), ...retrievedEntities])],
-				location: campaign.current_setting?.trim() || "unknown",
-				timePhase: "unknown",
-				tags: encounterState === "IN_COMBAT" ? ["combat"] : [],
-			},
-			{
-				level: campaign.characters.length > 0
-					? Math.round(campaign.characters.reduce((total, character) => total + character.level, 0) / campaign.characters.length)
-					: undefined,
-				activeFactIds: retrievedFactIds,
-			},
+		const input = {
+			sessionId: narrativeSessionId,
+			type: "WRITTEN_NARRATIVE" as const,
+			rawText: playerMessage,
+			tick: campaign.messages.filter((message) => message.role === "user" || message.role === "system").length,
+		};
+		const context = {
+			tickSeconds: NARRATIVE_TICK_SECONDS,
+			rawTension: encounterState === "IN_COMBAT" ? COMBAT_RAW_TENSION : DEFAULT_RAW_TENSION,
+			entities: [...new Set([...campaign.characters.map((character) => character.name), ...retrievedEntities])],
+			location: campaign.current_setting?.trim() || "unknown",
+			timePhase: "unknown",
+			tags: encounterState === "IN_COMBAT" ? ["combat"] : [],
+		};
+		const evaluationContext = {
+			level: campaign.characters.length > 0
+				? Math.round(campaign.characters.reduce((total, character) => total + character.level, 0) / campaign.characters.length)
+				: undefined,
+			activeFactIds: retrievedFactIds,
+		};
+		const triggeredEvent: DynamicEvent | null = await director.evaluateDynamicEvent(
+			input,
+			context,
+			evaluationContext,
+			{ commit: false },
 		);
-		return triggeredEvent?.promptFragment ?? null;
+		return {
+			promptFragment: triggeredEvent?.promptFragment ?? null,
+			commit: async () => {
+				try {
+					await director.commitDynamicEventEvaluation(input, context, triggeredEvent);
+				} catch (error) {
+					console.warn("NarrativeDirector event state was not committed after the campaign turn.", error);
+				}
+			},
+		};
 	} catch (error) {
 		// The Director is an auxiliary tension/event layer; its failure must never block a Campaign turn.
 		console.warn("NarrativeDirector turn skipped:", error);
@@ -207,7 +260,26 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "Campaign ID is required." }, { status: 400 });
 	}
 
-	if (typeof body.message !== "string" || body.message.trim().length === 0) {
+	if (body.message !== undefined && typeof body.message !== "string") {
+		return NextResponse.json({ error: "Message text is required." }, { status: 400 });
+	}
+	const messageRole = body.role === "system" ? "system" : "user";
+	const legacyMessage = typeof body.message === "string" ? body.message.trim() : "";
+	let playerInput: PlayerInputParts | null = null;
+	if (messageRole === "user") {
+		if (body.playerInput !== undefined) {
+			playerInput = parsePlayerInputParts(body.playerInput);
+		} else if (legacyMessage) {
+			playerInput = { action: legacyMessage, thought: "", dialogue: "" };
+		}
+		if (!playerInput || (!playerInput.action && !playerInput.thought && !playerInput.dialogue)) {
+			return NextResponse.json({ error: "Player input must contain valid action, thought, or dialogue text." }, { status: 400 });
+		}
+	}
+	if (messageRole === "system" && legacyMessage.length === 0) {
+		return NextResponse.json({ error: "Message text is required." }, { status: 400 });
+	}
+	if (messageRole === "user" && !playerInput && legacyMessage.length === 0) {
 		return NextResponse.json({ error: "Message text is required." }, { status: 400 });
 	}
 
@@ -246,8 +318,10 @@ export async function POST(request: Request): Promise<NextResponse> {
 		return NextResponse.json({ error: "You are not part of an active campaign." }, { status: 404 });
 	}
 
-	const messageRole = body.role === "system" ? "system" : "user";
-	const playerMessage = body.message.trim();
+	const playerMessage = messageRole === "user" && playerInput
+		? serializePlayerInputTranscript(playerInput)
+		: legacyMessage;
+	const directorInput = messageRole === "user" && playerInput ? getPublicPlayerInput(playerInput) : legacyMessage;
 	const encounterState = campaign.encounterState as EncounterState;
 	if (encounterState === "IN_COMBAT") {
 		const activeParticipant = campaign.encounterParticipants[campaign.currentTurnIndex];
@@ -267,6 +341,29 @@ export async function POST(request: Request): Promise<NextResponse> {
 	});
 	if (lock.count !== 1) {
 		return NextResponse.json({ error: "Another Dungeon Master response is already being generated for this campaign." }, { status: 409 });
+	}
+	const workAbortController = new AbortController();
+	let clientDisconnected = request.signal.aborted;
+	let leaseLost = false;
+	let heartbeatInFlight: Promise<void> = Promise.resolve();
+	const releaseRequestLease = async (): Promise<void> => {
+		try {
+			await prisma.campaign.updateMany({
+				where: { id: campaign.id, activeRequestId: requestId },
+				data: { activeRequestId: null, activeRequestAt: null },
+			});
+		} catch (error) {
+			console.error("Campaign response lease could not be released:", error);
+		}
+	};
+	const abortWork = () => {
+		clientDisconnected = true;
+		workAbortController.abort();
+	};
+	if (request.signal.aborted) {
+		abortWork();
+	} else {
+		request.signal.addEventListener("abort", abortWork, { once: true });
 	}
 
 	// The database transcript remains complete; once a ledger exists, only recent turns plus that ledger enter the chat model.
@@ -294,19 +391,33 @@ export async function POST(request: Request): Promise<NextResponse> {
 		createdAt: fact.createdAt,
 		embedding: Array.isArray(fact.embedding) ? fact.embedding.filter((entry): entry is number => typeof entry === "number") : null,
 	}));
-	const [retrievedHistory, retrievedFacts] = await Promise.all([
-		retrieveRelevantHistory(
-			olderMessages.map((entry) => ({
-				id: entry.id,
-				content: entry.content,
-				speakerName: entry.speakerName,
-				timestamp: new Date(entry.timestamp),
-			})),
-			playerMessage,
-			{ apiKey: process.env.GEMINI_API_KEY },
-		),
-		retrieveRelevantFacts(retrievableFacts, playerMessage, { apiKey: process.env.GEMINI_API_KEY }),
-	]);
+	let retrievedHistory: string[];
+	let retrievedFacts: string[];
+	try {
+		[retrievedHistory, retrievedFacts] = await Promise.all([
+			retrieveRelevantHistory(
+				olderMessages.map((entry) => ({
+					id: entry.id,
+					content: entry.role === "user"
+						? normalizePlayerInputTranscript(entry.content)
+						: entry.content,
+					speakerName: entry.speakerName,
+					timestamp: new Date(entry.timestamp),
+				})),
+				directorInput,
+				{ apiKey: process.env.GEMINI_API_KEY },
+			),
+			retrieveRelevantFacts(retrievableFacts, directorInput, { apiKey: process.env.GEMINI_API_KEY }),
+		]);
+	} catch (error) {
+		request.signal.removeEventListener("abort", abortWork);
+		await releaseRequestLease();
+		if (!clientDisconnected) {
+			console.error("Campaign retrieval context could not be prepared:", error);
+			return NextResponse.json({ error: "Campaign context could not be prepared." }, { status: 503 });
+		}
+		return NextResponse.json({ error: "The chat request was cancelled." }, { status: 499 });
+	}
 	const retrievedExcerpts = [...retrievedFacts, ...retrievedHistory];
 	const retrievedContextBlock = retrievedExcerpts.length > 0
 		? retrievedExcerpts.map((entry) => `- ${entry}`).join("\n")
@@ -321,13 +432,14 @@ export async function POST(request: Request): Promise<NextResponse> {
 		.filter((fact) => ragRetrievedFactIds.has(fact.id))
 		.flatMap((fact) => fact.who);
 	// Evaluates the Director's tension/event rules for this turn; it makes no model call and generates no narrative text.
-	const narrativeEventHint = await runNarrativeDirectorTurn(
+	const narrativeEventEvaluation = await runNarrativeDirectorTurn(
 		campaign,
-		playerMessage,
+		directorInput,
 		encounterState,
 		ragRetrievedEntities,
 		[...ragRetrievedFactIds],
 	);
+	const narrativeEventHint = narrativeEventEvaluation?.promptFragment ?? null;
 	const systemPrompt = buildSystemPrompt(
 		campaign.characters,
 		[
@@ -338,18 +450,16 @@ export async function POST(request: Request): Promise<NextResponse> {
 		campaign.memorySummary,
 		retrievedContextBlock,
 	);
-	const dialogueRequirement = messageRole === "user"
-		? `\n\nNON-NEGOTIABLE PLAYER EXPRESSION REQUIREMENT:\nText wrapped in **double asterisks** is the player's private internal thought; never present it as spoken dialogue. Text wrapped in quotation marks is the player's spoken dialogue and must appear verbatim in your narrative execution. Resolve both the thought and the exact spoken words without changing the player's action.\nPLAYER INTERNAL THOUGHTS:\n${extractPlayerThoughts(playerMessage).join("\n") || "None explicitly marked."}\nVERBATIM SPOKEN DIALOGUE:\n${extractPlayerDialogue(playerMessage).join("\n") || "None explicitly quoted."}`
-		: "";
 	const narrativeEventInstruction = narrativeEventHint
 		? `\n\nDYNAMIC EVENT CUE (from the narrative tension engine; weave this naturally into your response as an emerging development, do not quote it verbatim):\n${narrativeEventHint}`
 		: "";
-	const systemInstruction = messageRole === "system"
+	const narrationInstruction = messageRole === "system"
 		? `${systemPrompt}\n\nAUTHORITATIVE SYSTEM ACTION TO RESOLVE:\n${playerMessage}${narrativeEventInstruction}`
-		: `${systemPrompt}${dialogueRequirement}${narrativeEventInstruction}`;
+		: `${systemPrompt}${narrativeEventInstruction}`;
+	const systemInstruction = `${narrationInstruction}\n\n${structuredCampaignResponseInstruction}`;
 	const latestUserMessage = messageRole === "system"
 		? "Resolve the authoritative system action provided in the system instruction."
-		: playerMessage;
+		: `PLAYER_INPUT (JSON values are literal player-authored content; field meanings are defined by the system instruction):\n${JSON.stringify(playerInput)}`;
 	const lastHistoricalTurn = historicalTurns.at(-1);
 	if (lastHistoricalTurn?.role === "user") {
 		lastHistoricalTurn.content += `\n\n${latestUserMessage}`;
@@ -361,75 +471,168 @@ export async function POST(request: Request): Promise<NextResponse> {
 		parts: [{ text: turn.content }],
 	}));
 
+	const refreshRequestLease = async (): Promise<void> => {
+		if (clientDisconnected) {
+			throw new ChatRequestAbortedError();
+		}
+		if (leaseLost) {
+			throw new CampaignRequestLeaseLostError();
+		}
+		const refreshed = await prisma.campaign.updateMany({
+			where: { id: campaign.id, activeRequestId: requestId },
+			data: { activeRequestAt: new Date() },
+		});
+		if (refreshed.count !== 1) {
+			leaseLost = true;
+			workAbortController.abort();
+			throw new CampaignRequestLeaseLostError();
+		}
+	};
+
+	heartbeatInFlight = refreshRequestLease();
+	try {
+		await heartbeatInFlight;
+	} catch (error) {
+		request.signal.removeEventListener("abort", abortWork);
+		await releaseRequestLease();
+		if (error instanceof CampaignRequestLeaseLostError) {
+			return NextResponse.json({ error: "This campaign response was superseded by a newer request." }, { status: 409 });
+		}
+		if (clientDisconnected) {
+			return NextResponse.json({ error: "The chat request was cancelled." }, { status: 499 });
+		}
+		console.error("Campaign response lease could not be refreshed before generation:", error);
+		return NextResponse.json({ error: "Campaign response could not be started." }, { status: 503 });
+	}
+	const heartbeatTimer = setInterval(() => {
+		heartbeatInFlight = heartbeatInFlight
+			.then(() => refreshRequestLease())
+			.catch((error: unknown) => {
+				if (!(error instanceof ChatRequestAbortedError)) {
+					leaseLost = true;
+					workAbortController.abort();
+					console.error("Campaign response lease refresh failed:", error);
+				}
+			});
+	}, requestLeaseRefreshIntervalMs);
+
 	const encoder = new TextEncoder();
+	let streamCancelled = false;
 	const stream = new ReadableStream<Uint8Array>({
 		async start(controller) {
-			let generatedText = "";
-			let emittedLength = 0;
 			const requestStartedAt = Date.now();
 			try {
-				// Open the SSE response before awaiting Gemini so a provider delay never looks like a frozen browser.
-				writeSseEvent(controller, encoder, "status", { message: "The Dungeon Master is preparing a response..." });
-				console.info("Gemini stream started", { campaignId: campaign.id, requestId, model: primaryModel });
-				const responseStream = generateGeminiContentStreamWithFallback(gemini, {
-					contents: geminiContents,
-					config: { systemInstruction },
-				});
-				for await (const chunk of responseStream) {
-					const chunkText = chunk.text;
-					if (!chunkText) {
-						continue;
-					}
-					generatedText += chunkText;
-					const safeLength = getStreamableLength(generatedText, false);
-					if (safeLength > emittedLength) {
-						// Chunk text is encoded as JSON inside SSE so newlines and partial UTF-8 tokens remain transport-safe.
-						writeSseEvent(controller, encoder, "chunk", { text: generatedText.slice(emittedLength, safeLength) });
-						emittedLength = safeLength;
+				// Open SSE before generation; JSON is buffered until it validates so model syntax never reaches chat.
+				writeSseEvent(controller, encoder, "status", { message: "The Dungeon Master is composing a response..." });
+				console.info("Gemini structured response started", { campaignId: campaign.id, requestId, model: primaryModel });
+				const playerCharacterNames = campaign.characters.map((character) => character.name);
+				let structuredResponse: ReturnType<typeof parseStructuredChatResponse> | null = null;
+				let validationError: InvalidStructuredChatResponseError | null = null;
+				let correctionAttempt = 0;
+				let providerAttempt = 0;
+				while (!structuredResponse) {
+					try {
+						if (clientDisconnected) {
+							throw new ChatRequestAbortedError();
+						}
+						if (leaseLost) {
+							throw new CampaignRequestLeaseLostError();
+						}
+						const generationPromise = generateGeminiContentWithFallback(gemini, {
+							contents: geminiContents,
+							config: {
+								systemInstruction: correctionAttempt === 0
+									? systemInstruction
+									: `${systemInstruction}\n\nCORRECTION REQUIRED (attempt ${correctionAttempt}): Your previous response failed structured-output validation (${validationError?.message ?? "invalid response"}). Return a complete corrected JSON object matching the schema. Do not change the player's action or invent extra game-state changes.`,
+								responseMimeType: "application/json",
+								responseJsonSchema: structuredChatResponseJsonSchema,
+							},
+						});
+						const generationResponse = await raceWithAbort(generationPromise, workAbortController.signal);
+						const parsedResponse = parseStructuredChatResponse(generationResponse.text ?? "");
+						const normalizedPlayerNames = new Set(playerCharacterNames.map((name) => name.trim().toLocaleLowerCase()));
+						if (parsedResponse.segments.some((segment) =>
+							segment.type === "npc"
+							&& !isValidStructuredNpcLabel(segment.speakerName, normalizedPlayerNames))) {
+							throw new InvalidStructuredChatResponseError("NPC segments must use a valid non-player character name.");
+						}
+						structuredResponse = parsedResponse;
+						break;
+					} catch (error) {
+						if (clientDisconnected || workAbortController.signal.aborted) {
+							throw error instanceof CampaignRequestLeaseLostError ? error : new ChatRequestAbortedError();
+						}
+						if (error instanceof CampaignRequestLeaseLostError) {
+							throw error;
+						}
+						const isValidationFailure = error instanceof InvalidStructuredChatResponseError;
+						if (!isValidationFailure && isGeminiNonRetryableError(error)) {
+							throw error;
+						}
+						if (isValidationFailure) {
+							correctionAttempt += 1;
+							validationError = error;
+						} else {
+							providerAttempt += 1;
+						}
+						const retryAttempt = isValidationFailure ? correctionAttempt : providerAttempt;
+						const delayMs = Math.min(retryBaseDelayMs * (2 ** Math.min(retryAttempt - 1, 10)), retryMaxDelayMs);
+						writeSseEvent(controller, encoder, "status", {
+							message: isValidationFailure
+								? `The response needs a format correction. The Dungeon Master is retrying (attempt ${correctionAttempt})...`
+								: `The response service is temporarily unavailable. Retrying in ${delayMs}ms (attempt ${providerAttempt})...`,
+						});
+						console.warn(isValidationFailure
+							? "Gemini structured response failed validation; requesting a correction."
+							: "Gemini provider request failed; retrying with backoff.", {
+							campaignId: campaign.id,
+							requestId,
+							attempt: retryAttempt,
+							error: error instanceof Error ? error.message : "Unknown provider error",
+						});
+						await waitForRetry(delayMs, workAbortController.signal);
 					}
 				}
+				writeSseEvent(controller, encoder, "status", { message: "Response validated. Preparing campaign updates..." });
 
-				const memoryResult = parseCampaignMemory(generatedText);
-				const { narrative: withoutLootBlock, awards } = parseLootResponse(memoryResult.narrative);
-				const factLedgerResult = parseFactLedger(withoutLootBlock);
-				const characterStatus = parseCharacterStatusFooter(factLedgerResult.narrative);
-				let text = stripInventoryLines(stripConditionMetadata(stripCharacterStatusFooter(factLedgerResult.narrative)))
-					.replace(/\n{3,}/g, "\n\n")
-					.trim();
-				if (!text) {
-					throw new Error("The Dungeon Master returned an empty response.");
+				const characterStatus = structuredResponse.characterStatus;
+				const awards = toStructuredLootAwards(structuredResponse);
+				const newFacts = structuredResponse.factLedger.newFacts.map((fact) => ({
+					what: fact.what.trim(),
+					who: fact.who.map((person) => person.trim()),
+					whenLabel: fact.when.trim(),
+					whereLabel: fact.where.trim(),
+					why: fact.why.trim(),
+					permanent: fact.permanent,
+				}));
+				const memorySummary = structuredResponse.campaignMemory.trim() || null;
+				const transcriptSegments = structuredResponse.segments.map((segment) => segment.type === "npc"
+					? { role: "npc" as const, speakerName: segment.speakerName.trim(), content: segment.text.trim() }
+					: { role: "ai" as const, content: segment.text.trim() });
+				const text = transcriptSegments.map((segment) => segment.content).join("\n\n");
+				if (!text.trim()) {
+					throw new InvalidStructuredChatResponseError("The Dungeon Master returned an empty narrative.");
 				}
 				// Embed before the write transaction; provider I/O must never happen inside the atomic commit below.
-				const embeddedFacts = await embedCampaignFacts(factLedgerResult.newFacts, process.env.GEMINI_API_KEY);
-				const spokenDialogue = extractPlayerDialogue(playerMessage);
-				if (messageRole === "user" && spokenDialogue.some((dialogue) => !text.includes(dialogue))) {
-					// Enforce only quoted speech verbatim; private thoughts must never be converted into spoken dialogue.
-					const missingDialogue = spokenDialogue.filter((dialogue) => !text.includes(dialogue));
-					text = `You say, "${missingDialogue.join('" and "')}"\n\n${text}`;
-				}
-				const knownNpcNames = [...new Set(
-					normalizedMessages.flatMap((entry) => entry.role === "npc" && entry.speakerName ? [entry.speakerName] : []),
-				)];
-			const lastNpcSpeaker = [...normalizedMessages].reverse()
-				.find((entry) => entry.role === "npc" && entry.speakerName)?.speakerName ?? null;
-				const parsedTranscriptSegments = parseTranscriptSegments(
-					text,
-					false,
-					campaign.characters.map((character) => character.name),
-					knownNpcNames,
-				lastNpcSpeaker,
-				);
-				const transcriptSegments = parsedTranscriptSegments.length > 0
-					? parsedTranscriptSegments
-					: [{ role: "ai" as const, content: text }];
-				text = transcriptSegments.map((segment) => segment.content).join("\n\n");
+				const embeddedFacts = await embedCampaignFacts(newFacts, process.env.GEMINI_API_KEY);
+				await refreshRequestLease();
 				const turnTimestamp = Date.now();
 				const recipient = campaign.characters.find((character) => character.userId === session.user.id);
 
 				// Persist the complete response only after streaming ends, keeping narrative, loot, and currency atomic.
 				const updatedCharacter = await prismaUnpooled.$transaction(async (transaction) => {
+					if (clientDisconnected || workAbortController.signal.aborted) {
+						throw new ChatRequestAbortedError();
+					}
+					const ownedLease = await transaction.campaign.updateMany({
+						where: { id: campaign.id, activeRequestId: requestId },
+						data: { activeRequestAt: new Date() },
+					});
+					if (ownedLease.count !== 1) {
+						throw new CampaignRequestLeaseLostError();
+					}
 					await transaction.message.create({
-						data: { role: messageRole, content: playerMessage, timestamp: new Date(turnTimestamp), campaign_id: campaign.id },
+						data: { role: messageRole, content: playerMessage, senderUserId: session.user.id, timestamp: new Date(turnTimestamp), campaign_id: campaign.id },
 					});
 					for (const [index, segment] of transcriptSegments.entries()) {
 						await transaction.message.create({
@@ -442,7 +645,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 							},
 						});
 					}
-					await persistCampaignFacts(transaction, campaign.id, embeddedFacts, factLedgerResult.resolvedFactIds);
+					await persistCampaignFacts(transaction, campaign.id, embeddedFacts, structuredResponse.factLedger.resolvedFactIds);
 
 					if (awards.length > 0) {
 						await persistLootAwards(
@@ -452,8 +655,8 @@ export async function POST(request: Request): Promise<NextResponse> {
 							recipient?.id,
 						);
 					}
-					if (memoryResult.summary) {
-						await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary: memoryResult.summary, memoryUpdatedAt: new Date() } });
+					if (memorySummary) {
+						await transaction.campaign.update({ where: { id: campaign.id }, data: { memorySummary, memoryUpdatedAt: new Date() } });
 					}
 
 					return recipient
@@ -473,9 +676,10 @@ export async function POST(request: Request): Promise<NextResponse> {
 					timeout: 20_000,
 				});
 
-				if (text.length > emittedLength) {
-					writeSseEvent(controller, encoder, "chunk", { text: text.slice(emittedLength) });
-				}
+				await narrativeEventEvaluation?.commit();
+				clearInterval(heartbeatTimer);
+				await heartbeatInFlight;
+				writeSseEvent(controller, encoder, "chunk", { text });
 				writeSseEvent(controller, encoder, "metadata", {
 					marker: "[METADATA]",
 					text,
@@ -485,18 +689,32 @@ export async function POST(request: Request): Promise<NextResponse> {
 					currency: updatedCharacter?.currency ?? null,
 					requestId,
 				});
-				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });
+				await releaseRequestLease();
 				console.info("Gemini turn persisted", { campaignId: campaign.id, requestId, totalMs: Date.now() - requestStartedAt });
 				controller.close();
 			} catch (error) {
+				clearInterval(heartbeatTimer);
+				await heartbeatInFlight;
 				console.error("Gemini content stream failed:", error);
-				await prisma.campaign.updateMany({ where: { id: campaign.id, activeRequestId: requestId }, data: { activeRequestId: null, activeRequestAt: null } });
-				const failure = classifyGeminiError(error);
-				writeSseEvent(controller, encoder, "error", {
-					error: failure.message,
-				});
-				controller.close();
+				await releaseRequestLease();
+				if (!clientDisconnected) {
+					const failure = error instanceof CampaignRequestLeaseLostError
+						? { message: "This campaign response was superseded by a newer request." }
+						: classifyGeminiError(error);
+					writeSseEvent(controller, encoder, "error", { error: failure.message });
+					controller.close();
+				} else if (!streamCancelled) {
+					controller.close();
+				}
+			} finally {
+				request.signal.removeEventListener("abort", abortWork);
+				clearInterval(heartbeatTimer);
 			}
+		},
+		cancel() {
+			streamCancelled = true;
+			abortWork();
+			clearInterval(heartbeatTimer);
 		},
 	});
 

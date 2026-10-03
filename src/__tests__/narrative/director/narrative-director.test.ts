@@ -415,6 +415,36 @@ describe("NarrativeDirector", () => {
 		expect(harness.repository.history).toEqual([]);
 	});
 
+	it("previews dynamic events without consuming cooldowns, then commits them after the caller succeeds", async () => {
+		const stormEvent: DynamicEvent = {
+			id: "STORM",
+			minLevel: 0,
+			baseIntensity: 2,
+			requiredTags: [],
+			forbiddenFactIds: [],
+			promptFragment: "A storm rolls in from the coast.",
+			weight: 1,
+			cooldownSeconds: 120,
+		};
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register(stormEvent);
+		const harness = makeHarness([], { eventRegistry });
+		const eventInput = { ...input, tick: 210 };
+		const eventContext = { ...context, tickSeconds: 1 };
+
+		const preview = await harness.director.evaluateDynamicEvent(eventInput, eventContext, {}, { commit: false });
+
+		expect(preview?.id).toBe("STORM");
+		expect(harness.ledger.version()).toBe(0);
+		expect(harness.repository.session.ledgerVersion).toBe(0);
+
+		await harness.director.commitDynamicEventEvaluation(eventInput, eventContext, preview);
+
+		expect(harness.ledger.version()).toBe(1);
+		expect(harness.repository.session.ledgerVersion).toBe(1);
+		expect(harness.repository.turns).toEqual([]);
+	});
+
 	it("evaluateDynamicEvent returns null and leaves state unchanged when no event fires", async () => {
 		const harness = makeHarness([]);
 
