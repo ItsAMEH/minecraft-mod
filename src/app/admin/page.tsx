@@ -42,8 +42,8 @@ export default async function AdminPage() {
 	]);
 
 	return (
-		<main className="min-h-screen bg-slate-950 px-4 py-10 text-slate-100 sm:px-6 lg:px-8">
-			<div className="mx-auto max-w-6xl">
+		<main className="min-h-screen w-full bg-slate-950 px-4 py-10 text-slate-100 sm:px-6 lg:px-8">
+			<div className="w-full">
 				<Link href="/" className="text-sm font-semibold text-amber-200 hover:text-amber-100">Back to platform</Link>
 				<header className="mt-6 flex flex-wrap items-end justify-between gap-5 border-b border-amber-200/15 pb-6">
 					<div>

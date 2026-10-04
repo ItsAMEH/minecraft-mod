@@ -515,9 +515,9 @@ export default function SessionClient({
 	}
 
 	return (
-		<main className="min-h-dvh bg-slate-950 text-slate-100">
-			<div className="mx-auto grid min-h-dvh max-w-7xl lg:grid-cols-[minmax(0,1fr)_320px]">
-				<section className="flex h-dvh min-h-0 min-w-0 flex-col border-slate-800 lg:h-screen lg:max-h-screen lg:border-r">
+		<main className="min-h-screen w-full bg-slate-950 px-4 py-6 text-slate-100 md:px-8">
+			<div className="grid min-h-[calc(100dvh-3rem)] w-full grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+				<section className="flex min-h-[70dvh] min-w-0 flex-1 flex-col border-slate-800 lg:h-[calc(100dvh-3rem)] lg:min-h-0 lg:border-r">
 					<header className="border-b border-slate-800 bg-slate-900/80 px-5 py-5 sm:px-8">
 						<div className={isChatFocusMode ? "hidden sm:block" : ""}>
 							<AccountControls username={username} />
@@ -541,7 +541,7 @@ export default function SessionClient({
 					</header>
 
 					<div className="session-transcript min-h-0 flex-1 overflow-y-auto overscroll-y-auto touch-pan-y px-4 py-6 sm:px-8">
-						<div className="mx-auto flex max-w-3xl flex-col gap-4">
+						<div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
 							{recap ? (
 								<aside className="rounded-xl border border-amber-300/20 bg-amber-300/5 px-4 py-3 text-sm leading-6 text-amber-100">
 									<p className="mb-1 text-xs font-bold uppercase tracking-[0.2em] text-amber-300">Campaign recap</p>
@@ -572,9 +572,9 @@ export default function SessionClient({
 								return (
 									<div key={entry.id} className={`flex items-end gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
 											{entry.role === "ai" ? <Image src="/dungeon-master.svg" alt="Dungeon Master" width={34} height={34} className="size-[34px] shrink-0 rounded-full border border-amber-200/30" /> : entry.role === "npc" ? <span aria-label={entry.speakerName ?? "Character"} className="flex size-[34px] shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-slate-800 text-xs font-bold text-amber-200">{(entry.speakerName ?? "?").slice(0, 1).toLocaleUpperCase()}</span> : null}
-										<article className={`max-w-[85%] rounded-2xl px-4 py-3 sm:max-w-[75%] ${isUser ? "text-[10px] leading-6 rounded-br-sm bg-amber-300 text-slate-950 sm:text-sm" : "dm-narrative rounded-bl-sm border border-slate-700 bg-slate-900 text-slate-200"}`}>
+										<article className={`rounded-2xl px-4 py-3 ${isUser ? "max-w-[85%] rounded-br-sm bg-amber-300 text-[10px] leading-6 text-slate-950 sm:max-w-[75%] sm:text-sm" : "w-full max-w-4xl rounded-bl-sm border border-slate-700 bg-slate-900 text-slate-200"}`}>
 								{entry.role !== "user" ? <p className="mb-1 text-[10px] font-bold uppercase tracking-[0.2em] text-amber-300">{entry.role === "system" ? "System Action" : entry.role === "npc" ? entry.speakerName ?? "Character" : "Dungeon Master"}</p> : null}
-											{isUser ? <p className="whitespace-pre-wrap">{content}</p> : <ReactMarkdown>{content}</ReactMarkdown>}
+											{isUser ? <p className="whitespace-pre-wrap">{content}</p> : <div className="dm-narrative max-w-prose"><ReactMarkdown>{content}</ReactMarkdown></div>}
 										</article>
 										{isUser ? (currentCharacter.portraitDataUrl ? <Image src={currentCharacter.portraitDataUrl} alt={`${currentCharacter.name} portrait`} width={34} height={34} unoptimized className="size-[34px] shrink-0 rounded-full border border-amber-200/30 object-cover" /> : <span aria-label={`${currentCharacter.name} avatar`} className="flex size-[34px] shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-slate-800 text-xs font-bold text-amber-200">{currentCharacter.name.slice(0, 1).toLocaleUpperCase()}</span>) : null}
 									</div>
@@ -608,7 +608,7 @@ export default function SessionClient({
 					</div>
 
 					<div className="border-t border-slate-800 bg-slate-900/80 p-4 sm:p-6">
-						<form onSubmit={handleSubmit} className="mx-auto flex max-w-3xl flex-col gap-3">
+						<form onSubmit={handleSubmit} className="mx-auto flex w-full max-w-4xl flex-col gap-3">
 							<label htmlFor="message" className="text-xs font-semibold uppercase tracking-wider text-slate-400">Action</label>
 							<div className="overflow-hidden rounded-lg border border-slate-700 bg-slate-950 focus-within:border-amber-300">
 								<textarea
@@ -660,11 +660,11 @@ export default function SessionClient({
 								</button>
 							</div>
 						</form>
-						{error ? <p className="mx-auto mt-3 max-w-3xl text-sm text-red-300" role="alert">{error}</p> : null}
+						{error ? <p className="mx-auto mt-3 w-full max-w-4xl text-sm text-red-300" role="alert">{error}</p> : null}
 					</div>
 				</section>
 
-				<aside className={`border-t border-slate-800 bg-slate-900/40 p-6 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:border-t-0 ${isChatFocusMode ? "hidden sm:block" : ""}`}>
+				<aside className={`w-full border-t border-slate-800 bg-slate-900/40 p-6 lg:sticky lg:top-6 lg:h-[calc(100dvh-3rem)] lg:w-[360px] lg:overflow-y-auto lg:border-t-0 ${isChatFocusMode ? "hidden sm:block" : ""}`}>
 					<div className="flex border-b border-slate-800" role="tablist" aria-label="Character details">
 						<button type="button" role="tab" aria-selected={sheetTab === "character"} onClick={() => setSheetTab("character")} className={`border-b-2 px-3 py-3 text-xs font-bold uppercase tracking-widest ${sheetTab === "character" ? "border-amber-300 text-amber-200" : "border-transparent text-slate-500"}`}>Character</button>
 						<button type="button" role="tab" aria-selected={sheetTab === "inventory"} onClick={() => setSheetTab("inventory")} className={`border-b-2 px-3 py-3 text-xs font-bold uppercase tracking-widest ${sheetTab === "inventory" ? "border-amber-300 text-amber-200" : "border-transparent text-slate-500"}`}>Inventory</button>

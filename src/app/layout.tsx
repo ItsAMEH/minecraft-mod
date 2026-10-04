@@ -14,8 +14,8 @@ export const metadata: Metadata = {
  */
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en">
-      <body>{children}</body>
+    <html lang="en" className="min-h-screen w-full">
+      <body className="min-h-screen w-full">{children}</body>
     </html>
   );
 }

@@ -18,8 +18,8 @@ export default async function HomePage() {
   }
 
   return (
-    <main className="min-h-screen bg-slate-950 px-4 py-10 text-slate-100 sm:px-6 lg:px-8">
-      <div className="mx-auto max-w-5xl">
+    <main className="min-h-screen w-full bg-slate-950 px-4 py-10 text-slate-100 sm:px-6 lg:px-8">
+      <div className="w-full">
         <AccountControls username={session.user.name ?? "Adventurer"} />
         <header className="mb-10 mt-8 border-b border-amber-200/15 pb-8">
           <p className="mb-3 text-sm font-semibold uppercase tracking-[0.25em] text-amber-300">Welcome to the platform</p>
