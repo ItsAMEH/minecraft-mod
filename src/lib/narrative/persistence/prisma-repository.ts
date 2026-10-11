@@ -11,6 +11,7 @@ import type {
 	TurnResult,
 } from "@/lib/narrative/director/contracts";
 import { StaleStateError } from "@/lib/narrative/director/transaction";
+import { parsePacingState } from "@/lib/narrative/pacing/state";
 import type {
 	NarrativeRepository,
 	NarrativeCooldownState,
@@ -45,6 +46,34 @@ function serializeJson(value: unknown): string {
 		throw new TypeError("Value is not JSON serializable");
 	}
 	return serialized;
+}
+
+/** Converts a JSON-safe value into Prisma's input JSON representation. */
+function toPrismaJson(value: unknown): Prisma.InputJsonValue {
+	if (value === null) {
+		throw new TypeError("A root JSON value cannot be null");
+	}
+	if (typeof value === "string" || typeof value === "boolean") {
+		return value;
+	}
+	if (typeof value === "number") {
+		if (!Number.isFinite(value)) {
+			throw new TypeError("JSON numbers must be finite");
+		}
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.map((entry) => toPrismaJson(entry));
+	}
+	if (typeof value === "object") {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, entry]) => [
+				key,
+				entry === null ? null : toPrismaJson(entry),
+			]),
+		) as Prisma.InputJsonObject;
+	}
+	throw new TypeError("Value is not JSON serializable");
 }
 
 /** Maps a Prisma pinned-fact row to the domain fact contract. */
@@ -114,6 +143,7 @@ export class PrismaNarrativeRepository implements NarrativeRepository {
 			ledgerVersion: session.ledgerVersion,
 			nextEventEligibleAtSeconds: session.nextEventEligibleAtSeconds,
 			worldState: readJsonRecord(session.worldStateJson),
+			pacing: parsePacingState(session.pacingState),
 		};
 	}
 
@@ -127,7 +157,11 @@ export class PrismaNarrativeRepository implements NarrativeRepository {
 			if (latestDirectorTurn) {
 				await transaction.turnRow.update({
 					where: { id: latestDirectorTurn.id },
-					data: { resultJson: serializeJson(result) },
+					data: {
+						resultJson: serializeJson(result),
+						status: result.status,
+						statWarnings: result.statWarnings,
+					},
 				});
 			}
 		});
@@ -310,9 +344,19 @@ export class PrismaNarrativeRepository implements NarrativeRepository {
 				if (latestDirectorTurn) {
 					await transaction.turnRow.update({
 						where: { id: latestDirectorTurn.id },
-						data: { resultJson: serializeJson(result) },
+						data: {
+							resultJson: serializeJson(result),
+							status: result.status,
+							statWarnings: result.statWarnings,
+						},
 					});
 				}
+			},
+			savePacingState: async (sessionId, pacing) => {
+				await transaction.narrativeSession.update({
+					where: { id: sessionId },
+					data: { pacingState: toPrismaJson(pacing) },
+				});
 			},
 			saveEventCooldown: async (sessionId, event, readyAtSeconds) => {
 				await transaction.eventCooldownRow.upsert({

@@ -56,6 +56,7 @@ class VersionRepository implements NarrativeRepository {
 				appendTurns: async () => undefined,
 				applyStatChanges: async () => undefined,
 				saveTurnResult: async () => undefined,
+				savePacingState: async () => undefined,
 				saveEventCooldown: async () => undefined,
 				saveGlobalEventCooldown: async () => undefined,
 			};

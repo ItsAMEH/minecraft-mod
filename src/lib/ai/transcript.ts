@@ -128,6 +128,33 @@ export type NormalizedStoredTranscriptMessage = Omit<StoredTranscriptMessage, "r
 	role: NormalizedTranscriptRole;
 };
 
+const recentTranscriptContextRowLimit = 24;
+
+/**
+ * Selects a recent transcript suffix without detaching its first response from the action that prompted it.
+ * @param messages Complete campaign transcript ordered oldest first.
+ * @returns A suffix of at least 24 rows, expanded when needed to include the first response's action.
+ */
+export function selectRecentTranscriptContext(
+	messages: readonly NormalizedStoredTranscriptMessage[],
+): NormalizedStoredTranscriptMessage[] {
+	if (messages.length <= recentTranscriptContextRowLimit) {
+		return [...messages];
+	}
+
+	let startIndex = messages.length - recentTranscriptContextRowLimit;
+	if (messages[startIndex].role === "ai" || messages[startIndex].role === "npc") {
+		while (startIndex > 0 && (messages[startIndex - 1].role === "ai" || messages[startIndex - 1].role === "npc")) {
+			startIndex -= 1;
+		}
+		if (startIndex > 0 && (messages[startIndex - 1].role === "user" || messages[startIndex - 1].role === "system")) {
+			startIndex -= 1;
+		}
+	}
+
+	return messages.slice(startIndex);
+}
+
 /**
  * Selects one player's latest action and its complete AI/NPC response for reconnect display.
  * @param messages Complete campaign transcript ordered oldest first.

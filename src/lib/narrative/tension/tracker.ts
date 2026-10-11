@@ -22,6 +22,10 @@ const DEFAULT_TICK_SECONDS = 1;
 export interface EventPredicateContext {
 	tags?: string[];
 	activeFactIds?: string[];
+	/** Multiplies each candidate's weight; zero excludes it. Defaults to 1. */
+	weightModifier?: (event: DynamicEvent) => number;
+	/** Multiplies trigger probability, clamped to [0, 1]. Defaults to 1. */
+	probabilityScale?: number;
 }
 
 /**
@@ -83,6 +87,11 @@ export class TensionTracker {
 	/** @returns Next global eligibility time in seconds (s). */
 	get nextEligibleAtSeconds(): number {
 		return this.#nextEligibleAtSeconds;
+	}
+
+	/** Returns a persisted per-event cooldown deadline for diagnostics and tests. */
+	eventReadyAtSeconds(eventId: string): number | undefined {
+		return this.#eventReadyAtSeconds.get(eventId);
 	}
 
 	/** Restores the persisted global event refractory deadline, in seconds (s). */
@@ -260,35 +269,31 @@ export class TensionTracker {
 		const idleStartTick = Math.max(this.#lowTensionSinceTick, this.#lastEventTick);
 		const idleTicks = Math.max(NON_NEGATIVE_MINIMUM, nowTick - idleStartTick);
 		const deltaSeconds = idleTicks * this.#tickSeconds;
-		const probability = this.triggerProbability(deltaSeconds, notoriety, level);
+		const probabilityScale = predicateContext.probabilityScale ?? 1;
+		if (!Number.isFinite(probabilityScale)) {
+			throw new RangeError("probabilityScale must be finite");
+		}
+		const unscaledProbability = this.triggerProbability(deltaSeconds, notoriety, level);
+		const probability = Math.max(
+			NON_NEGATIVE_MINIMUM,
+			Math.min(PROBABILITY_MAXIMUM, unscaledProbability * probabilityScale),
+		);
 		const occurrenceSample = rng();
 		this.#validateRandomSample(occurrenceSample);
 		if (occurrenceSample >= probability) {
 			return null;
 		}
 
-		const activeTags = new Set(predicateContext.tags ?? []);
-		const activeFactIds = new Set(predicateContext.activeFactIds ?? []);
 		const eligibleCandidates = candidates
-			.filter((event) => {
-				if (event.minLevel > level || event.weight <= 0 || !Number.isFinite(event.weight)) {
-					return false;
-				}
-				if (!event.requiredTags.every((tag) => activeTags.has(tag))) {
-					return false;
-				}
-				if (event.forbiddenFactIds.some((factId) => activeFactIds.has(factId))) {
-					return false;
-				}
-				const readyAtSeconds = this.#eventReadyAtSeconds.get(event.id);
-				if (readyAtSeconds === undefined) {
-					return true;
-				}
-				const nowSeconds = this.#secondsAtTick(nowTick);
-				return nowSeconds >= readyAtSeconds;
+			.filter((event) => this.#passesPredicates(event, nowTick, level, predicateContext))
+			.map((event) => {
+				const modifier = predicateContext.weightModifier?.(event) ?? 1;
+				const effectiveWeight = event.weight * modifier;
+				return { event, effectiveWeight };
 			})
-			.sort((a, b) => compareIds(a.id, b.id));
-		const totalWeight = eligibleCandidates.reduce((sum, event) => sum + event.weight, 0);
+			.filter(({ effectiveWeight }) => Number.isFinite(effectiveWeight) && effectiveWeight > 0)
+			.sort((a, b) => compareIds(a.event.id, b.event.id));
+		const totalWeight = eligibleCandidates.reduce((sum, candidate) => sum + candidate.effectiveWeight, 0);
 		if (eligibleCandidates.length === 0 || !Number.isFinite(totalWeight) || totalWeight <= 0) {
 			return null;
 		}
@@ -297,15 +302,15 @@ export class TensionTracker {
 		this.#validateRandomSample(selectionSample);
 		const weightedSelection = selectionSample * totalWeight;
 		let cumulativeWeight = 0;
-		let selectedEvent: DynamicEvent | undefined;
-		for (const event of eligibleCandidates) {
-			cumulativeWeight += event.weight;
+		let selectedCandidate: (typeof eligibleCandidates)[number] | undefined;
+		for (const candidate of eligibleCandidates) {
+			cumulativeWeight += candidate.effectiveWeight;
 			if (weightedSelection < cumulativeWeight) {
-				selectedEvent = event;
+				selectedCandidate = candidate;
 				break;
 			}
 		}
-		const eventToReturn = selectedEvent ?? eligibleCandidates[eligibleCandidates.length - 1];
+		const eventToReturn = (selectedCandidate ?? eligibleCandidates[eligibleCandidates.length - 1]).event;
 		this.#lastEventTick = nowTick;
 		const selectedAtSeconds = this.#secondsAtTick(nowTick);
 		this.#eventReadyAtSeconds.set(
@@ -317,6 +322,49 @@ export class TensionTracker {
 			requiredTags: [...eventToReturn.requiredTags],
 			forbiddenFactIds: [...eventToReturn.forbiddenFactIds],
 		};
+	}
+
+	/**
+	 * Checks whether an event still satisfies level, tag, fact, weight, and cooldown predicates.
+	 * @param event Event to revalidate.
+	 * @param nowTick Current non-negative tick.
+	 * @param level Current level.
+	 * @param predicateContext Optional scene tags and active fact IDs.
+	 * @returns Whether this exact event can currently be delivered.
+	 */
+	isEventDeliverable(
+		event: DynamicEvent,
+		nowTick: number,
+		level: number,
+		predicateContext: EventPredicateContext = {},
+	): boolean {
+		this.#validateTick(nowTick);
+		if (!Number.isFinite(level) || level < 0) {
+			throw new RangeError("level must be finite and non-negative");
+		}
+		return this.#passesPredicates(event, nowTick, level, predicateContext);
+	}
+
+	/** Applies the shared level, scene, fact, weight, and per-event cooldown predicates. */
+	#passesPredicates(
+		event: DynamicEvent,
+		nowTick: number,
+		level: number,
+		predicateContext: EventPredicateContext,
+	): boolean {
+		if (event.minLevel > level || event.weight <= 0 || !Number.isFinite(event.weight)) {
+			return false;
+		}
+		const activeTags = new Set(predicateContext.tags ?? []);
+		if (!event.requiredTags.every((tag) => activeTags.has(tag))) {
+			return false;
+		}
+		const activeFactIds = new Set(predicateContext.activeFactIds ?? []);
+		if (event.forbiddenFactIds.some((factId) => activeFactIds.has(factId))) {
+			return false;
+		}
+		const readyAtSeconds = this.#eventReadyAtSeconds.get(event.id);
+		return readyAtSeconds === undefined || this.#secondsAtTick(nowTick) >= readyAtSeconds;
 	}
 
 	/**

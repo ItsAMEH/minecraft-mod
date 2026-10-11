@@ -3,6 +3,8 @@
 
 import type { InputType, PinnedFact, StatChange } from "@/lib/narrative/domain/types";
 import type { DynamicEvent } from "@/lib/narrative/events/registry";
+import type { Beat, BeatPermission } from "@/lib/narrative/pacing/beat";
+import type { PacingPhase, PacingState } from "@/lib/narrative/pacing/state";
 
 /** Validated player input consumed by the director. */
 export interface PlayerInput {
@@ -29,19 +31,51 @@ export interface DynamicEventEvaluationContext {
 	level?: number;
 	/** Active fact IDs surfaced by the caller's current RAG retrieval. */
 	activeFactIds?: string[];
+	/** Optional current-turn facts supplied by an external narration pipeline. */
+	turnSignals?: {
+		newFactWeights?: number[];
+		resolvedFactWeights?: number[];
+		actionRejected?: boolean;
+	};
 }
+
+/** Outcome class of one director turn. */
+export type TurnStatus = "OK" | "ACTION_REJECTED" | "MODEL_FAILED";
 
 /** Final public result from one director turn. */
 export interface TurnResult {
 	sessionId: string;
 	narrativeText: string;
-	refereeRejected: boolean;
+	status: TurnStatus;
+	/** Reasons for ACTION_REJECTED or MODEL_FAILED; empty when status is OK. */
 	rejectionReason: string[];
+	/** Rejected or ignored stat proposals on an otherwise valid turn. */
+	statWarnings: string[];
+	/** @deprecated Use status. Equals status !== "OK" to preserve old consumers. */
+	refereeRejected: boolean;
 	statChanges: Record<string, number>;
 	worldStateChanges: Record<string, unknown>;
 	triggeredEvent: DynamicEvent | null;
 	ledgerVersion: number;
 	createdAtMs: number;
+	/** Non-player-facing retrieval degradation diagnostics. */
+	retrievalWarnings?: string[];
+	/** Non-player-facing explanation of pacing and event-gate decisions. */
+	pacing?: {
+		phase: PacingPhase;
+		beat: Beat;
+		permission: BeatPermission;
+		reasons: string[];
+		eventAction: "DELIVER" | "DEFER" | "NONE";
+	};
+}
+
+/** External-path preview committed only after the campaign caller accepts its turn. */
+export interface DynamicEventPreview {
+	event: DynamicEvent | null;
+	pacing: PacingState;
+	action: "DELIVER" | "DEFER" | "NONE";
+	ledgerVersion: number;
 }
 
 /** A staged, validated stat update with the resulting absolute value. */
@@ -60,6 +94,7 @@ export interface NarrativeSessionState {
 	ledgerVersion: number;
 	nextEventEligibleAtSeconds: number;
 	worldState: Record<string, unknown>;
+	pacing: PacingState;
 }
 
 /** Creates a defensive copy of pinned-fact mutable fields. */

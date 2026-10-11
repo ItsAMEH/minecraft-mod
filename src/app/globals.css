@@ -39,7 +39,7 @@ h3 {
 	}
 }
 
-.dm-narrative p + p {
+.dm-narrative p+p {
 	margin-top: 1rem;
 }
 
@@ -58,10 +58,12 @@ h3 {
 }
 
 @keyframes status-update {
+
 	0%,
 	100% {
 		background-color: transparent;
 	}
+
 	35% {
 		background-color: rgb(251 191 36 / 0.08);
 	}

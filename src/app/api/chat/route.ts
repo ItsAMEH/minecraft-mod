@@ -13,7 +13,7 @@ import {
 	toStructuredLootAwards,
 } from "@/lib/ai/structuredChatResponse";
 import { retrieveRelevantFacts, retrieveRelevantHistory, type RetrievableFact } from "@/lib/ai/memoryRetrieval";
-import { normalizeStoredTranscriptMessages } from "@/lib/ai/transcript";
+import { normalizeStoredTranscriptMessages, selectRecentTranscriptContext } from "@/lib/ai/transcript";
 import { embedCampaignFacts, persistCampaignFacts } from "@/lib/ai/persistFacts";
 import { persistLootAwards } from "@/lib/ai/persistLoot";
 import { buildSystemPrompt } from "@/lib/ai/prompts";
@@ -26,9 +26,9 @@ import {
 	type PlayerInputParts,
 } from "@/lib/ai/playerInput";
 import type { EncounterState } from "@/lib/engine/rules";
-import type { DynamicEvent } from "@/lib/narrative/events/registry";
 import { prisma, prismaUnpooled } from "@/lib/prisma";
 import { getDirector } from "@/lib/narrative/server/container";
+import { buildNarrativeContextTags } from "@/lib/narrative/pacing/context-tags";
 
 export const maxDuration = 300;
 
@@ -132,9 +132,9 @@ function buildChatHistory(
 			? `[Authoritative System Action]\n${entry.content}`
 			: entry.role === "user"
 				? normalizePlayerInputTranscript(entry.content)
-			: entry.role === "npc" && entry.speakerName
-				? `NPC ${entry.speakerName}: ${entry.content}`
-				: entry.content;
+				: entry.role === "npc" && entry.speakerName
+					? `NPC ${entry.speakerName}: ${entry.content}`
+					: entry.content;
 		const previous = turns.at(-1);
 		if (previous?.role === role) {
 			previous.content += `\n\n${text}`;
@@ -173,7 +173,7 @@ async function runNarrativeDirectorTurn(
 		hostId: string | null;
 		narrativeSessionId: string | null;
 		current_setting: string | null;
-		messages: Array<{ role: string }>;
+		messages: Array<{ role: string; speakerName: string | null }>;
 		characters: Array<{ name: string; level: number }>;
 	},
 	playerMessage: string,
@@ -204,7 +204,7 @@ async function runNarrativeDirectorTurn(
 			entities: [...new Set([...campaign.characters.map((character) => character.name), ...retrievedEntities])],
 			location: campaign.current_setting?.trim() || "unknown",
 			timePhase: "unknown",
-			tags: encounterState === "IN_COMBAT" ? ["combat"] : [],
+			tags: buildNarrativeContextTags(campaign.messages, encounterState),
 		};
 		const evaluationContext = {
 			level: campaign.characters.length > 0
@@ -212,17 +212,16 @@ async function runNarrativeDirectorTurn(
 				: undefined,
 			activeFactIds: retrievedFactIds,
 		};
-		const triggeredEvent: DynamicEvent | null = await director.evaluateDynamicEvent(
+		const preview = await director.previewDynamicEvent(
 			input,
 			context,
 			evaluationContext,
-			{ commit: false },
 		);
 		return {
-			promptFragment: triggeredEvent?.promptFragment ?? null,
+			promptFragment: preview.event?.promptFragment ?? null,
 			commit: async () => {
 				try {
-					await director.commitDynamicEventEvaluation(input, context, triggeredEvent);
+					await director.commitDynamicEventEvaluation(input, context, preview);
 				} catch (error) {
 					console.warn("NarrativeDirector event state was not committed after the campaign turn.", error);
 				}
@@ -306,7 +305,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 					currency: true,
 				},
 			},
-			// The complete transcript is required for long-range continuity and memory-tag recall.
+			// The complete transcript is the source for recent context and long-range retrieval.
 			messages: { orderBy: { timestamp: "asc" } },
 			encounterParticipants: { where: { isActive: true }, orderBy: { turnOrder: "asc" } },
 			// Unresolved facts are the RAG system's durable memory beyond the windowed transcript.
@@ -366,7 +365,7 @@ export async function POST(request: Request): Promise<NextResponse> {
 		request.signal.addEventListener("abort", abortWork, { once: true });
 	}
 
-	// The database transcript remains complete; once a ledger exists, only recent turns plus that ledger enter the chat model.
+	// The full transcript remains available for retrieval; the model gets recent history plus the ledger and selected older excerpts.
 	const normalizedMessages = normalizeStoredTranscriptMessages(
 		campaign.messages.map((entry) => ({
 			id: entry.id,
@@ -377,10 +376,14 @@ export async function POST(request: Request): Promise<NextResponse> {
 		})),
 		campaign.characters.map((character) => character.name),
 	);
-	const contextMessages = campaign.memorySummary ? normalizedMessages.slice(-24) : normalizedMessages;
+	const contextMessages = campaign.memorySummary
+		? selectRecentTranscriptContext(normalizedMessages)
+		: normalizedMessages;
 	const historicalTurns = buildChatHistory(contextMessages);
-	// Older messages the windowed context above already dropped are still searchable through RAG.
-	const olderMessages = campaign.memorySummary ? normalizedMessages.slice(0, -24) : [];
+	// Only messages outside the complete recent exchange are eligible for historical retrieval.
+	const olderMessages = campaign.memorySummary
+		? normalizedMessages.slice(0, normalizedMessages.length - contextMessages.length)
+		: [];
 	const retrievableFacts: RetrievableFact[] = campaign.facts.map((fact) => ({
 		id: fact.id,
 		what: fact.what,

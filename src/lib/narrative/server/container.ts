@@ -9,6 +9,15 @@ import { loadNarrativeEnv, type NarrativeEnv } from "@/lib/narrative/env";
 import { EventRegistry } from "@/lib/narrative/events/registry";
 import { DEFAULT_NARRATIVE_EVENTS } from "@/lib/narrative/events/catalog";
 import { Bm25Index } from "@/lib/narrative/retrieval/bm25-index";
+import {
+	DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES,
+	EmbeddingCache,
+} from "@/lib/narrative/retrieval/embedding-cache";
+import {
+	createGeminiEmbedder,
+	createLlmProvider,
+	GEMINI_EMBEDDING_MODEL,
+} from "@/lib/narrative/llm/provider";
 import { GptTokenizerCounter } from "@/lib/narrative/retrieval/tokenizer";
 import { InMemoryVectorIndex } from "@/lib/narrative/retrieval/vector-index";
 import { HeuristicReranker } from "@/lib/narrative/retrieval/reranker";
@@ -18,7 +27,6 @@ import { DefaultPromptRouter } from "@/lib/narrative/director/prompt-router";
 import { MapStatRuleSet } from "@/lib/narrative/director/stat-rules";
 import { NarrativeDirector } from "@/lib/narrative/director/narrative-director";
 import { PrismaNarrativeRepository } from "@/lib/narrative/persistence/prisma-repository";
-import { createGeminiEmbedder, createLlmProvider } from "@/lib/narrative/llm/provider";
 
 /** Denominator for converting a cryptographic integer sample into an RNG value in [0, 1). */
 const RANDOM_INTEGER_RANGE = 1_000_000;
@@ -31,6 +39,10 @@ const MAX_NOTORIETY = 100;
 
 const repository = new PrismaNarrativeRepository();
 const tokenCounter = new GptTokenizerCounter();
+const embeddingCache = new EmbeddingCache(
+	GEMINI_EMBEDDING_MODEL,
+	DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES,
+);
 const directorPromises = new Map<string, Promise<NarrativeDirector>>();
 let sharedLlmClient: ReturnType<typeof createLlmProvider> | undefined;
 let sharedLlmConfiguration: string | undefined;
@@ -119,11 +131,12 @@ async function createDirector(
 		ledger,
 		tracker: tensionTracker,
 		eventRegistry,
-		bm25: new Bm25Index(),
+		createBm25: () => new Bm25Index(),
 		vector: {
-			index: new InMemoryVectorIndex(vectorDim),
+			createIndex: () => new InMemoryVectorIndex(vectorDim),
 			embedder,
 		},
+		embeddingCache,
 		reranker: new HeuristicReranker(clock),
 		packer: packContext,
 		llm: getSharedLlmClient(environment),
@@ -144,6 +157,8 @@ function createDirectorConfig(environment: NarrativeEnv) {
 		maxContextTokens: environment.NARRATIVE_MAX_CONTEXT_TOKENS,
 		reservedOutputTokens: environment.NARRATIVE_RESERVED_OUTPUT_TOKENS,
 		tokenCounter,
+		embeddingCacheMaxEntries: DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES,
+		embeddingConcurrency: 8,
 		tension: {
 			...DEFAULT_TENSION_CONFIG,
 			tMinSeconds: environment.NARRATIVE_TMIN_SECONDS,

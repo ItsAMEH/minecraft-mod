@@ -1,5 +1,5 @@
 // src/__tests__/narrative/director/narrative-director.test.ts
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { LedgerEntry, PinnedFact, TurnPayload } from "@/lib/narrative/domain/types";
 import { EventRegistry, type DynamicEvent } from "@/lib/narrative/events/registry";
 import type { LlmClient } from "@/lib/narrative/llm/client";
@@ -9,8 +9,9 @@ import { GptTokenizerCounter } from "@/lib/narrative/retrieval/tokenizer";
 import { Bm25Index } from "@/lib/narrative/retrieval/bm25-index";
 import { HashingEmbedder, InMemoryVectorIndex } from "@/lib/narrative/retrieval/vector-index";
 import { HeuristicReranker } from "@/lib/narrative/retrieval/reranker";
-import { DEFAULT_TENSION_CONFIG } from "@/lib/narrative/tension/config";
+import { DEFAULT_TENSION_CONFIG, type TensionConfig } from "@/lib/narrative/tension/config";
 import { TensionTracker } from "@/lib/narrative/tension/tracker";
+import { createPacingConfig, type PacingConfig } from "@/lib/narrative/pacing/config";
 import type {
 	NarrativeSessionState,
 	ResolvedStatChange,
@@ -24,6 +25,7 @@ import type {
 	NarrativeRepository,
 	NarrativeWriteTransaction,
 } from "@/lib/narrative/persistence/repository";
+import { createInitialPacingState } from "@/lib/narrative/pacing/state";
 
 /** Test token counter whose exact counts are stable and inexpensive. */
 const counter = new GptTokenizerCounter();
@@ -86,6 +88,7 @@ class FakeNarrativeRepository implements NarrativeRepository {
 		ledgerVersion: 0,
 		nextEventEligibleAtSeconds: 0,
 		worldState: { health: 9 },
+		pacing: createInitialPacingState(),
 	};
 	#tail: Promise<void> = Promise.resolve();
 
@@ -148,11 +151,15 @@ class FakeNarrativeRepository implements NarrativeRepository {
 				saveTurnResult: async (_sessionId, turnResult) => {
 					this.results.push(turnResult);
 				},
+				savePacingState: async (_sessionId, pacing) => {
+					this.session.pacing = pacing;
+				},
 				saveEventCooldown: async () => undefined,
 				saveGlobalEventCooldown: async (_sessionId, readyAtSeconds) => {
 					this.session.nextEventEligibleAtSeconds = readyAtSeconds;
 				},
 			});
+
 			this.session.ledgerVersion += 1;
 			return resultValue;
 		});
@@ -186,6 +193,10 @@ function makeHarness(
 		rules?: Readonly<Record<string, { min: number; max: number; locked: boolean }>>;
 		llm?: CountedLlmClient;
 		eventRegistry?: EventRegistry;
+		rng?: () => number;
+		pacingEnabled?: boolean;
+		pacingOverrides?: Partial<PacingConfig>;
+		trackerConfig?: TensionConfig;
 	} = {},
 ) {
 	const ledger = new ContinuityLedger({ tokenCounter: counter, now: () => 0 });
@@ -193,28 +204,34 @@ function makeHarness(
 	const llm = options.llm ?? new FakeLlmClient(responses, options.afterComplete);
 	const clock = (): number => 1_000_000;
 	const embedder = new HashingEmbedder(16);
+	const trackerConfig = options.trackerConfig ?? DEFAULT_TENSION_CONFIG;
+	const tracker = new TensionTracker(trackerConfig);
 	const director = new NarrativeDirector({
 		promptRouter: new DefaultPromptRouter(),
 		ledger,
-		tracker: new TensionTracker(DEFAULT_TENSION_CONFIG),
+		tracker,
 		eventRegistry: options.eventRegistry ?? new EventRegistry(),
-		bm25: new Bm25Index(),
-		vector: { index: new InMemoryVectorIndex(embedder.dim), embedder },
+		createBm25: () => new Bm25Index(),
+		vector: { createIndex: () => new InMemoryVectorIndex(embedder.dim), embedder },
 		reranker: new HeuristicReranker(clock),
 		packer: packContext,
 		llm,
 		repository,
 		clock,
-		rng: () => 0.5,
+		rng: options.rng ?? (() => 0.5),
 		config: {
 			maxContextTokens: 20_000,
 			reservedOutputTokens: 100,
-			tension: DEFAULT_TENSION_CONFIG,
+			tension: trackerConfig,
 			tokenCounter: counter,
+			pacing: createPacingConfig({
+				enabled: options.pacingEnabled ?? true,
+				...options.pacingOverrides,
+			}),
 		},
 		statRules: new MapStatRuleSet(options.rules ?? {}),
 	});
-	return { director, ledger, repository, llm };
+	return { director, ledger, repository, llm, tracker };
 }
 
 const context = {
@@ -244,16 +261,37 @@ function storytellerResponse(text = "The gate shudders."): string {
 }
 
 describe("NarrativeDirector", () => {
+	it("warns once when relaxation crosses 30 story turns", async () => {
+		const harness = makeHarness([]);
+		harness.repository.session.pacing = {
+			...createInitialPacingState(),
+			storyTurn: 30,
+			phaseSinceStoryTurn: 0,
+		};
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		await harness.director.previewDynamicEvent(input, context);
+
+		expect(warn).toHaveBeenCalledWith(
+			"Narrative pacing remained in RELAXATION for more than 30 story turns.",
+			expect.objectContaining({ sessionId: input.sessionId, turnsInRelaxation: 31 }),
+		);
+		warn.mockRestore();
+	});
+
 	it("commits a valid turn and increments both ledger and repository versions", async () => {
 		const harness = makeHarness([storytellerResponse()]);
 
 		const result = await harness.director.processTurn(input, context);
 
 		expect(result.narrativeText).toBe("The gate shudders.");
+		expect(result.status).toBe("OK");
 		expect(result.refereeRejected).toBe(false);
 		expect(result.ledgerVersion).toBe(1);
 		expect(harness.ledger.version()).toBe(1);
 		expect(harness.repository.session.ledgerVersion).toBe(1);
+		expect(harness.repository.session.pacing.storyTurn).toBe(1);
+		expect(result.pacing?.eventAction).toBe("NONE");
 		expect(harness.repository.turns.map((turn) => turn.role)).toEqual(["player", "director"]);
 	});
 
@@ -269,6 +307,7 @@ describe("NarrativeDirector", () => {
 		expect(harness.ledger.version()).toBe(0);
 		expect(harness.repository.session.ledgerVersion).toBe(0);
 		expect(harness.repository.turns).toEqual([]);
+		expect(result.status).toBe("MODEL_FAILED");
 	});
 
 	it("rejects a stale model result without performing partial repository writes", async () => {
@@ -282,10 +321,20 @@ describe("NarrativeDirector", () => {
 		});
 		ledgerReference.current = harness.ledger;
 
-		await expect(harness.director.processTurn(input, context)).rejects.toBeInstanceOf(StaleStateError);
+		await expect(harness.director.processTurn(input, { ...context, rawTension: 1 })).rejects.toBeInstanceOf(StaleStateError);
+		expect(harness.tracker.tension).toBe(0);
 		expect(harness.repository.session.ledgerVersion).toBe(0);
 		expect(harness.repository.turns).toEqual([]);
 		expect(harness.repository.history).toEqual([]);
+		expect(harness.repository.session.pacing.storyTurn).toBe(0);
+	});
+
+	it("applies tension to the real tracker only after a successful commit", async () => {
+		const harness = makeHarness([storytellerResponse()]);
+
+		await harness.director.processTurn(input, { ...context, rawTension: 1 });
+
+		expect(harness.tracker.tension).toBeCloseTo(0.2);
 	});
 
 	it("clamps a stat proposal to its injected server-owned range", async () => {
@@ -312,11 +361,128 @@ describe("NarrativeDirector", () => {
 		expect(harness.repository.session.worldState.health).toBe(10);
 	});
 
-	it("returns a rejection reason for an invalid referee action without stat changes", async () => {
+	it("realizes delivered event seeds when enabled and keeps legacy text when disabled", async () => {
+		const stormEvent: DynamicEvent = {
+			id: "REALIZED_STORM",
+			category: "environmental",
+			minLevel: 0,
+			baseIntensity: 1,
+			requiredTags: [],
+			forbiddenFactIds: [],
+			promptFragment: "A storm gathers beyond the ridge.",
+			weight: 1,
+			cooldownSeconds: 0,
+		};
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register(stormEvent);
+		const trackerConfig = {
+			...DEFAULT_TENSION_CONFIG,
+			lambdaBase: 1,
+			lambda0: 0,
+			tMinSeconds: 0,
+			lambdaMax: 1,
+			refractoryBaseSeconds: 0,
+		};
+		const pacingOverrides = {
+			minTurnsBetweenEvents: 1,
+			rampTurns: 1,
+			openTagBeats: { travel: "TRAVEL" as const },
+		};
+		const turnContext = { ...context, tags: ["travel"] };
+		const turnInput = { ...input, tick: 210 };
+		const makeEventReadyHarness = (responses: string[], realizeEventsWithModel: boolean) => {
+			const harness = makeHarness(responses, {
+				eventRegistry,
+				rng: () => 0,
+				pacingOverrides: { ...pacingOverrides, realizeEventsWithModel },
+				trackerConfig,
+			});
+			harness.repository.session.pacing = {
+				...createInitialPacingState(),
+				phase: "BUILD_UP",
+				storyTurn: 10,
+			};
+			return harness;
+		};
+
+		const legacy = makeEventReadyHarness([storytellerResponse()], false);
+		const legacyResult = await legacy.director.processTurn(turnInput, turnContext);
+		expect(legacyResult.narrativeText).toContain(stormEvent.promptFragment);
+		expect(legacy.llm.calls).toBe(1);
+
+		const realized = makeEventReadyHarness([
+			storytellerResponse("The wagon slows."),
+			'{"eventText":"Thunder rolls over the ridge, and the horses turn toward the darkening sky."}',
+		], true);
+		const realizedResult = await realized.director.processTurn(turnInput, turnContext);
+		expect(realizedResult.narrativeText).toContain(
+			"Thunder rolls over the ridge, and the horses turn toward the darkening sky.",
+		);
+		expect(realizedResult.narrativeText).not.toContain(stormEvent.promptFragment);
+		expect(realized.llm.calls).toBe(2);
+
+		const invalidRealization = makeEventReadyHarness([
+			storytellerResponse(),
+			"invalid event JSON",
+			"still invalid event JSON",
+		], true);
+		const fallbackResult = await invalidRealization.director.processTurn(turnInput, turnContext);
+		expect(fallbackResult.status).toBe("OK");
+		expect(fallbackResult.narrativeText).toContain(stormEvent.promptFragment);
+		expect(invalidRealization.llm.calls).toBe(3);
+	});
+
+	it("persists invalid referee turns but discards their fact and event proposals", async () => {
 		const response = JSON.stringify({
 			actionValid: false,
 			statChanges: {},
 			consequence: "The sealed gate cannot be opened from this side.",
+			newPinnedFacts: [makeFact("PROPOSED_FACT")],
+			resolvedFactIds: ["EXISTING_FACT"],
+		});
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register({
+			id: "DUE_EVENT",
+			category: "omen",
+			minLevel: 0,
+			baseIntensity: 1,
+			requiredTags: [],
+			forbiddenFactIds: [],
+			promptFragment: "A due event.",
+			weight: 1,
+			cooldownSeconds: 0,
+		});
+		const harness = makeHarness([response], { eventRegistry, rng: () => 0 });
+		harness.repository.facts.set("EXISTING_FACT", makeFact("EXISTING_FACT"));
+
+		const result = await harness.director.processTurn(
+			{ ...input, type: "SELECTION_CHOICE", tick: 210 },
+			context,
+		);
+
+		expect(result.status).toBe("ACTION_REJECTED");
+		expect(result.refereeRejected).toBe(true);
+		expect(result.rejectionReason).toEqual([
+			"Referee rejected the action: The sealed gate cannot be opened from this side.",
+		]);
+		expect(result.statWarnings).toEqual([]);
+		expect(result.triggeredEvent).toBeNull();
+		expect(harness.repository.facts.has("PROPOSED_FACT")).toBe(false);
+		expect(harness.repository.facts.has("EXISTING_FACT")).toBe(true);
+		expect(harness.repository.turns.map((turn) => turn.role)).toEqual(["player", "director"]);
+		expect(harness.repository.history[0].confidence).toBe(0.5);
+		expect(harness.repository.history[0].sourceFactIds).toEqual([]);
+		expect(harness.ledger.version()).toBe(1);
+		expect(harness.repository.session.pacing.storyTurn).toBe(0);
+	});
+
+	it("keeps rejected stat proposals as warnings on an otherwise valid action", async () => {
+		const response = JSON.stringify({
+			actionValid: true,
+			statChanges: {
+				unknown: { stat: "unknown", op: "ADD", value: 1, min: 0, max: 5 },
+			},
+			consequence: "The blow lands.",
 			newPinnedFacts: [],
 			resolvedFactIds: [],
 		});
@@ -327,10 +493,10 @@ describe("NarrativeDirector", () => {
 			context,
 		);
 
-		expect(result.refereeRejected).toBe(true);
-		expect(result.rejectionReason).toContain(
-			"Referee rejected the action: The sealed gate cannot be opened from this side.",
-		);
+		expect(result.status).toBe("OK");
+		expect(result.refereeRejected).toBe(false);
+		expect(result.rejectionReason).toEqual([]);
+		expect(result.statWarnings).toEqual(["Rejected unknown stat unknown"]);
 	});
 
 	it("allows exactly one concurrent commit from a shared version", async () => {
@@ -390,6 +556,7 @@ describe("NarrativeDirector", () => {
 	it("evaluateDynamicEvent triggers an event and commits cooldowns without calling the model", async () => {
 		const stormEvent: DynamicEvent = {
 			id: "STORM",
+			category: "environmental",
 			minLevel: 0,
 			baseIntensity: 2,
 			requiredTags: [],
@@ -400,7 +567,7 @@ describe("NarrativeDirector", () => {
 		};
 		const eventRegistry = new EventRegistry();
 		await eventRegistry.register(stormEvent);
-		const harness = makeHarness([], { eventRegistry });
+		const harness = makeHarness([], { eventRegistry, pacingEnabled: false });
 
 		const triggeredEvent = await harness.director.evaluateDynamicEvent(
 			{ ...input, tick: 210 },
@@ -418,6 +585,7 @@ describe("NarrativeDirector", () => {
 	it("previews dynamic events without consuming cooldowns, then commits them after the caller succeeds", async () => {
 		const stormEvent: DynamicEvent = {
 			id: "STORM",
+			category: "environmental",
 			minLevel: 0,
 			baseIntensity: 2,
 			requiredTags: [],
@@ -428,7 +596,7 @@ describe("NarrativeDirector", () => {
 		};
 		const eventRegistry = new EventRegistry();
 		await eventRegistry.register(stormEvent);
-		const harness = makeHarness([], { eventRegistry });
+		const harness = makeHarness([], { eventRegistry, pacingEnabled: false });
 		const eventInput = { ...input, tick: 210 };
 		const eventContext = { ...context, tickSeconds: 1 };
 
@@ -446,7 +614,7 @@ describe("NarrativeDirector", () => {
 	});
 
 	it("evaluateDynamicEvent returns null and leaves state unchanged when no event fires", async () => {
-		const harness = makeHarness([]);
+		const harness = makeHarness([], { pacingEnabled: false });
 
 		const triggeredEvent = await harness.director.evaluateDynamicEvent(
 			{ ...input, tick: 1 },
@@ -459,9 +627,121 @@ describe("NarrativeDirector", () => {
 		expect(harness.repository.session.ledgerVersion).toBe(0);
 	});
 
+	it("previews and atomically commits the external path's pacing state with a delivered event", async () => {
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register({
+			id: "EXTERNAL_EVENT",
+			category: "environmental",
+			minLevel: 0,
+			baseIntensity: 1,
+			requiredTags: [],
+			forbiddenFactIds: [],
+			promptFragment: "A light flashes on the horizon.",
+			weight: 1,
+			cooldownSeconds: 0,
+		});
+		const harness = makeHarness([], {
+			eventRegistry,
+			rng: () => 0,
+			pacingOverrides: {
+				minTurnsBetweenEvents: 1,
+				rampTurns: 1,
+				openTagBeats: { travel: "TRAVEL" },
+			},
+			trackerConfig: {
+				...DEFAULT_TENSION_CONFIG,
+				lambdaBase: 1,
+				lambda0: 0,
+				tMinSeconds: 0,
+				lambdaMax: 1,
+				refractoryBaseSeconds: 0,
+			},
+		});
+		harness.repository.session.pacing = {
+			...createInitialPacingState(),
+			phase: "BUILD_UP",
+			storyTurn: 10,
+		};
+		const eventInput = { ...input, tick: 210 };
+		const eventContext = { ...context, tickSeconds: 1, tags: ["travel"] };
+		const preview = await harness.director.previewDynamicEvent(
+			eventInput,
+			eventContext,
+			{ turnSignals: {} },
+		);
+
+		expect(preview.action).toBe("DELIVER");
+		expect(preview.event?.id).toBe("EXTERNAL_EVENT");
+		expect(harness.repository.session.pacing.storyTurn).toBe(10);
+		expect(harness.tracker.eventReadyAtSeconds("EXTERNAL_EVENT")).toBeUndefined();
+
+		await harness.director.commitDynamicEventEvaluation(eventInput, eventContext, preview);
+
+		expect(harness.repository.session.pacing.storyTurn).toBe(11);
+		expect(harness.repository.session.pacing.recentEvents).toEqual([
+			{ id: "EXTERNAL_EVENT", category: "environmental", intensity: 1, storyTurn: 11 },
+		]);
+		expect(harness.tracker.eventReadyAtSeconds("EXTERNAL_EVENT")).toBe(210);
+	});
+
+	it("discards an external pacing preview when its repository commit is stale", async () => {
+		const eventRegistry = new EventRegistry();
+		await eventRegistry.register({
+			id: "STALE_EVENT",
+			category: "environmental",
+			minLevel: 0,
+			baseIntensity: 1,
+			requiredTags: [],
+			forbiddenFactIds: [],
+			promptFragment: "A light flashes on the horizon.",
+			weight: 1,
+			cooldownSeconds: 0,
+		});
+		const harness = makeHarness([], {
+			eventRegistry,
+			rng: () => 0,
+			pacingOverrides: {
+				minTurnsBetweenEvents: 1,
+				rampTurns: 1,
+				openTagBeats: { travel: "TRAVEL" },
+			},
+			trackerConfig: {
+				...DEFAULT_TENSION_CONFIG,
+				lambdaBase: 1,
+				lambda0: 0,
+				tMinSeconds: 0,
+				lambdaMax: 1,
+				refractoryBaseSeconds: 0,
+			},
+		});
+		harness.repository.session.pacing = {
+			...createInitialPacingState(),
+			phase: "BUILD_UP",
+			storyTurn: 10,
+		};
+		const eventInput = { ...input, tick: 210 };
+		const eventContext = { ...context, tickSeconds: 1, tags: ["travel"], rawTension: 0.2 };
+		const preview = await harness.director.previewDynamicEvent(
+			eventInput,
+			eventContext,
+			{ turnSignals: {} },
+		);
+		const persistedPacing = harness.repository.session.pacing;
+		await harness.ledger.pinFact(makeFact("CONCURRENT"));
+		harness.repository.session.ledgerVersion = 1;
+
+		await expect(
+			harness.director.commitDynamicEventEvaluation(eventInput, eventContext, preview),
+		).rejects.toBeInstanceOf(StaleStateError);
+		expect(harness.repository.session.pacing).toBe(persistedPacing);
+		expect(harness.tracker.tension).toBe(0);
+		expect(harness.tracker.eventReadyAtSeconds("STALE_EVENT")).toBeUndefined();
+	});
+
 	it("evaluateDynamicEvent uses campaign level and retrieved RAG facts for event predicates", async () => {
 		const levelEvent: DynamicEvent = {
 			id: "LEVEL_EVENT",
+			category: "opportunity",
 			minLevel: 4,
 			baseIntensity: 1,
 			requiredTags: [],
@@ -472,7 +752,7 @@ describe("NarrativeDirector", () => {
 		};
 		const eventRegistry = new EventRegistry();
 		await eventRegistry.register(levelEvent);
-		const harness = makeHarness([], { eventRegistry });
+		const harness = makeHarness([], { eventRegistry, pacingEnabled: false });
 
 		const triggeredEvent = await harness.director.evaluateDynamicEvent(
 			{ ...input, tick: 210 },
@@ -482,7 +762,7 @@ describe("NarrativeDirector", () => {
 
 		expect(triggeredEvent?.id).toBe("LEVEL_EVENT");
 
-		const blockedHarness = makeHarness([], { eventRegistry });
+		const blockedHarness = makeHarness([], { eventRegistry, pacingEnabled: false });
 		const blockedEvent = await blockedHarness.director.evaluateDynamicEvent(
 			{ ...input, tick: 210 },
 			{ ...context, tickSeconds: 1 },

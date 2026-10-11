@@ -6,6 +6,7 @@ import { EventRegistry, type DynamicEvent } from "@/lib/narrative/events/registr
 function makeEvent(id: string, overrides: Partial<DynamicEvent> = {}): DynamicEvent {
 	return {
 		id,
+		category: "omen",
 		minLevel: 1,
 		baseIntensity: 2,
 		requiredTags: ["night"],

@@ -13,6 +13,7 @@ function createTracker(config: TensionConfig = DEFAULT_TENSION_CONFIG): TensionT
 function makeEvent(id: string, overrides: Partial<DynamicEvent> = {}): DynamicEvent {
 	return {
 		id,
+		category: "omen",
 		minLevel: 0,
 		baseIntensity: 1,
 		requiredTags: [],
@@ -157,5 +158,59 @@ describe("TensionTracker", () => {
 
 		expect(tracker.maybeTrigger(181, 50, 5, [event], () => 0)).toBeNull();
 		expect(() => tracker.restoreEventCooldown("BAD", -1)).toThrow(RangeError);
+	});
+
+	it("excludes candidates with zero effective weight without drawing a selection sample", () => {
+		const tracker = createTracker();
+		tracker.updateTension(0, 210, 1);
+		let rngCalls = 0;
+		const result = tracker.maybeTrigger(
+			210,
+			50,
+			5,
+			[makeEvent("OMEN")],
+			() => {
+				rngCalls += 1;
+				return 0;
+			},
+			{ weightModifier: () => 0 },
+		);
+
+		expect(result).toBeNull();
+		expect(rngCalls).toBe(1);
+	});
+
+	it("scales trigger probability and never triggers at a zero scale", () => {
+		const event = makeEvent("OMEN");
+		const zeroScale = createTracker();
+		zeroScale.updateTension(0, 210, 1);
+		expect(zeroScale.maybeTrigger(210, 50, 5, [event], () => 0, { probabilityScale: 0 })).toBeNull();
+
+		const defaultScale = createTracker();
+		const explicitScale = createTracker();
+		defaultScale.updateTension(0, 210, 1);
+		explicitScale.updateTension(0, 210, 1);
+		expect(explicitScale.maybeTrigger(210, 50, 5, [event], () => 0, { probabilityScale: 1 }))
+			.toEqual(defaultScale.maybeTrigger(210, 50, 5, [event], () => 0));
+	});
+
+	it("revalidates event level, tags, facts, and cooldowns before delivery", () => {
+		const tracker = createTracker();
+		const event = makeEvent("OMEN", {
+			minLevel: 2,
+			requiredTags: ["night"],
+			forbiddenFactIds: ["SAFE"],
+			cooldownSeconds: 60,
+		});
+		const predicateContext = { tags: ["night"], activeFactIds: [] };
+
+		expect(tracker.isEventDeliverable(event, 0, 3, predicateContext)).toBe(true);
+		expect(tracker.isEventDeliverable(event, 0, 1, predicateContext)).toBe(false);
+		expect(tracker.isEventDeliverable(event, 0, 3, { tags: [], activeFactIds: [] })).toBe(false);
+		expect(tracker.isEventDeliverable(event, 0, 3, { tags: ["night"], activeFactIds: ["SAFE"] })).toBe(false);
+		tracker.restoreEventCooldown(event.id, 10);
+		tracker.updateTension(0, 0, 1);
+		expect(tracker.isEventDeliverable(event, 9, 3, predicateContext)).toBe(false);
+		expect(tracker.isEventDeliverable(event, 10, 3, predicateContext)).toBe(true);
 	});
 });

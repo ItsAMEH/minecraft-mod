@@ -1,6 +1,11 @@
 // src/__tests__/ai/transcript.test.ts
 import { describe, expect, it } from "vitest";
-import { normalizeStoredTranscriptMessages, parseTranscriptSegments, selectRecentPlayerConversation } from "@/lib/ai/transcript";
+import {
+	normalizeStoredTranscriptMessages,
+	parseTranscriptSegments,
+	selectRecentPlayerConversation,
+	selectRecentTranscriptContext,
+} from "@/lib/ai/transcript";
 
 describe("parseTranscriptSegments", () => {
 	it("separates tagged NPC speech from narrator prose", () => {
@@ -145,5 +150,51 @@ describe("selectRecentPlayerConversation", () => {
 		];
 
 		expect(selectRecentPlayerConversation(messages, "PLAYER_A")).toEqual(messages);
+	});
+});
+
+describe("selectRecentTranscriptContext", () => {
+	const message = (id: string, role: "user" | "ai" | "npc" | "system") => ({
+		id,
+		role,
+		content: id,
+		timestamp: id,
+	});
+
+	it("extends the row window to include the action that prompted a split response", () => {
+		const messages = [
+			message("old-action", "user"),
+			message("triggering-action", "user"),
+			...Array.from({ length: 24 }, (_, index) =>
+				message(`response-${index}`, index === 11 ? "npc" : "ai"),
+			),
+		];
+
+		expect(selectRecentTranscriptContext(messages)).toEqual(messages.slice(1));
+	});
+
+	it("keeps a complete recent exchange when the row boundary already starts at its action", () => {
+		const messages = [
+			message("older-action", "user"),
+			message("older-reply", "ai"),
+			message("recent-action", "user"),
+			...Array.from({ length: 23 }, (_, index) =>
+				message(`recent-response-${index}`, index === 11 ? "npc" : "ai"),
+			),
+		];
+
+		expect(selectRecentTranscriptContext(messages)).toEqual(messages.slice(2));
+	});
+
+	it("includes a system action when it prompted the first response in the window", () => {
+		const messages = [
+			message("previous-action", "user"),
+			message("system-action", "system"),
+			...Array.from({ length: 24 }, (_, index) =>
+				message(`system-response-${index}`, index === 11 ? "npc" : "ai"),
+			),
+		];
+
+		expect(selectRecentTranscriptContext(messages)).toEqual(messages.slice(1));
 	});
 });

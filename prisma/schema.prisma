@@ -205,6 +205,7 @@ model NarrativeSession {
 	ledgerVersion    Int                @default(0)
 	nextEventEligibleAtSeconds Float     @default(0)
 	worldStateJson   String             @default("{}")
+	pacingState      Json               @default("{}")
 	createdAt        DateTime           @default(now())
 	updatedAt        DateTime           @updatedAt
 	facts            PinnedFactRow[]
@@ -258,6 +259,8 @@ model TurnRow {
 	tick         Int
 	tokenEstimate Int
 	resultJson   String?
+	status       String           @default("OK")
+	statWarnings Json             @default("[]")
 	createdAt    DateTime         @default(now())
 	session      NarrativeSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 

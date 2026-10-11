@@ -1,9 +1,20 @@
 // src/lib/narrative/events/registry.ts
 /** Stage 4 assumption: tags and fact IDs use exact, case-sensitive identity matching. */
 
+/** Narrative role used to pace an event category. */
+export type EventCategory =
+	| "combat"
+	| "complication"
+	| "environmental"
+	| "omen"
+	| "social"
+	| "discovery"
+	| "opportunity";
+
 /** One weighted, predicate-gated dynamic world event. */
 export interface DynamicEvent {
 	id: string;
+	category: EventCategory;
 	minLevel: number;
 	baseIntensity: 1 | 2 | 3 | 4 | 5;
 	requiredTags: string[];
@@ -97,6 +108,17 @@ export class EventRegistry {
 		const validIntensity = [1, 2, 3, 4, 5].includes(event.baseIntensity);
 		if (event.id.length === 0 || !validIntensity) {
 			throw new RangeError("event requires an ID and intensity from 1 through 5");
+		}
+		if (![
+			"combat",
+			"complication",
+			"environmental",
+			"omen",
+			"social",
+			"discovery",
+			"opportunity",
+		].includes(event.category)) {
+			throw new RangeError("event category is invalid");
 		}
 		if (!Number.isSafeInteger(event.minLevel) || event.minLevel < 0) {
 			throw new RangeError("minLevel must be a non-negative integer");

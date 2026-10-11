@@ -21,6 +21,14 @@ import type { ContinuityLedger } from "@/lib/narrative/ledger/continuity-ledger"
 import type { PackContextArgs, PackedContext } from "@/lib/narrative/ledger/context-packer";
 import type { NarrativeRepository } from "@/lib/narrative/persistence/repository";
 import { Bm25Index } from "@/lib/narrative/retrieval/bm25-index";
+import {
+	DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES,
+	EmbeddingCache,
+} from "@/lib/narrative/retrieval/embedding-cache";
+import {
+	DEFAULT_EMBEDDING_CONCURRENCY,
+	mapWithConcurrency,
+} from "@/lib/narrative/retrieval/map-with-concurrency";
 import type { TokenCounter } from "@/lib/narrative/retrieval/tokenizer";
 import type { Embedder } from "@/lib/narrative/retrieval/vector-index";
 import { InMemoryVectorIndex } from "@/lib/narrative/retrieval/vector-index";
@@ -30,11 +38,29 @@ import { toSearchString } from "@/lib/narrative/retrieval/query";
 import type { Reranker } from "@/lib/narrative/retrieval/reranker";
 import type { TensionConfig } from "@/lib/narrative/tension/config";
 import type { TensionTracker } from "@/lib/narrative/tension/tracker";
-import type { DynamicEventEvaluationContext, NarrativeContext, PlayerInput, ResolvedStatChange, TurnResult } from "@/lib/narrative/director/contracts";
+import type {
+	DynamicEventEvaluationContext,
+	DynamicEventPreview,
+	NarrativeContext,
+	NarrativeSessionState,
+	PlayerInput,
+	ResolvedStatChange,
+	TurnResult,
+} from "@/lib/narrative/director/contracts";
 import type { PromptRouter, RoutedPrompt } from "@/lib/narrative/director/prompt-router";
 import type { StatRuleSet } from "@/lib/narrative/director/stat-rules";
 import { NarrativeTransaction } from "@/lib/narrative/director/transaction";
+import { completeWithSchemaRetry } from "@/lib/narrative/director/validated-completion";
+import { realizeEventText } from "@/lib/narrative/director/event-realization";
 import type { DynamicEvent } from "@/lib/narrative/events/registry";
+import { DEFAULT_PACING_CONFIG, type PacingConfig } from "@/lib/narrative/pacing/config";
+import { inferBeat, type BeatFactSignal, type BeatInference } from "@/lib/narrative/pacing/beat";
+import { decideEventDelivery } from "@/lib/narrative/pacing/delivery";
+import {
+	advancePacing,
+	parsePacingState,
+	type PacingState,
+} from "@/lib/narrative/pacing/state";
 
 /** Maximum evidence documents considered before context-budget packing. */
 export const DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT = 50;
@@ -42,7 +68,7 @@ export const DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT = 50;
 export const DIRECTOR_MODEL_ATTEMPT_LIMIT = 2;
 /** Vector retrieval components grouped as one injected dependency. */
 export interface DirectorVectorSearch {
-	index: InMemoryVectorIndex;
+	createIndex: () => InMemoryVectorIndex;
 	embedder?: Embedder;
 }
 
@@ -52,6 +78,9 @@ export interface NarrativeDirectorConfig {
 	reservedOutputTokens: number;
 	tension: TensionConfig;
 	tokenCounter: TokenCounter;
+	embeddingCacheMaxEntries?: number;
+	embeddingConcurrency?: number;
+	pacing?: PacingConfig;
 }
 
 /** Dependencies for deterministic narrative orchestration. */
@@ -60,8 +89,9 @@ export interface NarrativeDirectorDependencies {
 	ledger: ContinuityLedger;
 	tracker: TensionTracker;
 	eventRegistry: EventRegistry;
-	bm25: Bm25Index;
+	createBm25: () => Bm25Index;
 	vector: DirectorVectorSearch;
+	embeddingCache?: EmbeddingCache;
 	reranker: Reranker;
 	packer: (args: PackContextArgs) => PackedContext;
 	llm: LlmClient;
@@ -72,25 +102,42 @@ export interface NarrativeDirectorDependencies {
 	statRules: StatRuleSet;
 }
 
-type ModelResponse =
-	| z.infer<typeof refereeResponseSchema>
-	| z.infer<typeof storytellerResponseSchema>;
+type RefereeResponse = z.infer<typeof refereeResponseSchema>;
+type StorytellerResponse = z.infer<typeof storytellerResponseSchema>;
+type ParsedResponse =
+	| { kind: "referee"; data: RefereeResponse }
+	| { kind: "storyteller"; data: StorytellerResponse };
 
-type ParseResult =
-	| { success: true; data: ModelResponse }
-	| { success: false; reason: string };
+interface TurnOutcome {
+	narrativeText: string;
+	newPinnedFacts: RefereeResponse["newPinnedFacts"] | StorytellerResponse["newPinnedFacts"];
+	resolvedFactIds: string[];
+	actionValid: boolean;
+	statProposals: Record<string, StatChange>;
+	worldStateChanges: Record<string, unknown>;
+}
 
-/** Retry instruction appended after invalid or schema-incompatible model output. */
-const MODEL_RETRY_INSTRUCTION =
-	"Your previous response did not match the required JSON schema. Return corrected RAW JSON ONLY.";
+interface PacingTurnSignals {
+	activeFactIds: string[];
+	newFacts: BeatFactSignal[];
+	resolvedFacts: BeatFactSignal[];
+	unknownResolvedFactIds: string[];
+	signalsAvailable: boolean;
+	actionRejected: boolean;
+}
 
-/** Matches an optional leading/trailing ``` or ```json fence around an otherwise raw JSON body. */
-const JSON_FENCE_PATTERN = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
+interface PacingDecisionResult {
+	beat: BeatInference | null;
+	event: DynamicEvent | null;
+	action: "DELIVER" | "DEFER" | "NONE";
+	nextPacing: PacingState;
+	reasons: string[];
+}
 
-/** Removes a markdown code fence the model may add despite JSON-mode instructions, without altering valid raw JSON. */
-function stripJsonFences(raw: string): string {
-	const match = JSON_FENCE_PATTERN.exec(raw.trim());
-	return match ? match[1] : raw;
+function isDynamicEventPreview(
+	value: DynamicEvent | DynamicEventPreview | null,
+): value is DynamicEventPreview {
+	return value !== null && "pacing" in value && "action" in value;
 }
 
 /**
@@ -101,8 +148,9 @@ export class NarrativeDirector {
 	readonly #ledger: ContinuityLedger;
 	readonly #tracker: TensionTracker;
 	readonly #eventRegistry: EventRegistry;
-	readonly #bm25: Bm25Index;
+	readonly #createBm25: () => Bm25Index;
 	readonly #vector: DirectorVectorSearch;
+	readonly #embeddingCache: EmbeddingCache;
 	readonly #reranker: Reranker;
 	readonly #packer: (args: PackContextArgs) => PackedContext;
 	readonly #llm: LlmClient;
@@ -111,7 +159,7 @@ export class NarrativeDirector {
 	readonly #rng: () => number;
 	readonly #config: NarrativeDirectorConfig;
 	readonly #statRules: StatRuleSet;
-	readonly #indexedVectorIds = new Set<string>();
+	readonly #pacingConfig: PacingConfig;
 	readonly #systemPromptTokens: number;
 
 	/**
@@ -123,8 +171,13 @@ export class NarrativeDirector {
 		this.#ledger = dependencies.ledger;
 		this.#tracker = dependencies.tracker;
 		this.#eventRegistry = dependencies.eventRegistry;
-		this.#bm25 = dependencies.bm25;
+		this.#createBm25 = dependencies.createBm25;
 		this.#vector = dependencies.vector;
+		const embedder = dependencies.vector.embedder;
+		this.#embeddingCache = dependencies.embeddingCache ?? new EmbeddingCache(
+			embedder?.modelId ?? `embedding-dim-${embedder?.dim ?? 0}`,
+			dependencies.config.embeddingCacheMaxEntries ?? DEFAULT_EMBEDDING_CACHE_MAX_ENTRIES,
+		);
 		this.#reranker = dependencies.reranker;
 		this.#packer = dependencies.packer;
 		this.#llm = dependencies.llm;
@@ -132,6 +185,7 @@ export class NarrativeDirector {
 		this.#clock = dependencies.clock;
 		this.#rng = dependencies.rng;
 		this.#config = dependencies.config;
+		this.#pacingConfig = dependencies.config.pacing ?? DEFAULT_PACING_CONFIG;
 		this.#statRules = dependencies.statRules;
 		const refereePromptTokens = this.#config.tokenCounter.count(
 			this.#promptRouter.route("SELECTION_CHOICE").systemPrompt,
@@ -162,38 +216,54 @@ export class NarrativeDirector {
 		const query = this.#buildQuery(input, context);
 		const documentMap = this.#buildDocuments(snapshot.facts, snapshot.history, input, context);
 		const searchText = toSearchString(query);
-		this.#bm25.clear();
+		const bm25 = this.#createBm25();
 		for (const document of documentMap.values()) {
-			this.#bm25.add(document);
+			bm25.add(document);
 		}
-		const lexicalResults = this.#bm25.search(searchText, DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT);
+		const lexicalResults = bm25.search(searchText, DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT);
+		const retrievalWarnings: string[] = [];
 		let vectorResults: ScoredDoc[] = [];
-		if (this.#vector.embedder) {
-			for (const id of this.#indexedVectorIds) {
-				this.#vector.index.remove(id);
-			}
-			this.#indexedVectorIds.clear();
+		const embedder = this.#vector.embedder;
+		if (embedder) {
+			const vectorIndex = this.#vector.createIndex();
 			const documentEntries = [...documentMap.entries()];
-			const documentEmbeddings = await Promise.all(
-				documentEntries.map(([, document]) => this.#vector.embedder?.embed(document.text)),
+			const documentEmbeddings = await mapWithConcurrency(
+				documentEntries,
+				this.#config.embeddingConcurrency ?? DEFAULT_EMBEDDING_CONCURRENCY,
+				async ([id, document]) => {
+					try {
+						const embedding = await this.#embeddingCache.getOrCompute(
+							document.text,
+							(text) => embedder.embed(text),
+						);
+						return { id, embedding, failed: false };
+					} catch {
+						return { id, embedding: null, failed: true };
+					}
+				},
 			);
-			for (let index = 0; index < documentEntries.length; index += 1) {
-				const [id] = documentEntries[index];
-				const embedding = documentEmbeddings[index];
-				if (!embedding) {
-					continue;
+			for (const result of documentEmbeddings) {
+				if (result.failed) {
+					retrievalWarnings.push("A document embedding failed; lexical retrieval was used for that document.");
+				} else if (result.embedding) {
+					vectorIndex.add(result.id, result.embedding);
 				}
-				this.#vector.index.add(id, embedding);
-				this.#indexedVectorIds.add(id);
 			}
-			const queryEmbedding = await this.#vector.embedder.embed(searchText);
-			vectorResults = this.#vector.index
-				.search(queryEmbedding, DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT)
-				.filter((result) => result.score > 0)
-				.flatMap((result) => {
-					const document = documentMap.get(result.id);
-					return document ? [{ docId: result.id, doc: document, score: result.score }] : [];
-				});
+			try {
+				const queryEmbedding = await this.#embeddingCache.getOrCompute(
+					searchText,
+					(text) => embedder.embed(text),
+				);
+				vectorResults = vectorIndex
+					.search(queryEmbedding, DIRECTOR_RETRIEVAL_CANDIDATE_LIMIT)
+					.filter((result) => result.score > 0)
+					.flatMap((result) => {
+						const document = documentMap.get(result.id);
+						return document ? [{ docId: result.id, doc: document, score: result.score }] : [];
+					});
+			} catch {
+				retrievalWarnings.push("The query embedding failed; lexical-only retrieval was used.");
+			}
 		}
 		const fusedResults = reciprocalRankFusion([lexicalResults, vectorResults]);
 		const rerankedResults = await this.#reranker.rerank(query, fusedResults);
@@ -241,49 +311,76 @@ export class NarrativeDirector {
 		}
 
 		// 6. JSON and Zod validation occurred in the bounded retry helper; model faults return a rejected result.
-		const response = modelOutput.data;
-		const isRefereeResponse = prompt.kind === "referee";
-		const narrativeText = "consequence" in response
-			? response.consequence
-			: response.narrativeText;
-		const newPinnedFacts = response.newPinnedFacts;
-		const resolvedFactIds = response.resolvedFactIds;
+		const outcome: TurnOutcome = modelOutput.response.kind === "referee"
+			? {
+				narrativeText: modelOutput.response.data.consequence,
+				newPinnedFacts: modelOutput.response.data.newPinnedFacts,
+				resolvedFactIds: modelOutput.response.data.resolvedFactIds,
+				actionValid: modelOutput.response.data.actionValid,
+				statProposals: modelOutput.response.data.statChanges,
+				worldStateChanges: {},
+			}
+			: {
+				narrativeText: modelOutput.response.data.narrativeText,
+				newPinnedFacts: modelOutput.response.data.newPinnedFacts,
+				resolvedFactIds: modelOutput.response.data.resolvedFactIds,
+				actionValid: true,
+				statProposals: {},
+				worldStateChanges: modelOutput.response.data.worldStateChanges,
+			};
+		const isRefereeResponse = modelOutput.response.kind === "referee";
+		const refereeRejectedAction = isRefereeResponse && !outcome.actionValid;
+		const newPinnedFacts = refereeRejectedAction ? [] : outcome.newPinnedFacts;
+		const resolvedFactIds = refereeRejectedAction ? [] : outcome.resolvedFactIds;
 
 		// 7. Apply server-owned stat rules; rejected proposals are returned with reasons, never silently ignored.
-		const statResolution = isRefereeResponse
-			? this.#resolveStatChanges(
-				(response as z.infer<typeof refereeResponseSchema>).statChanges,
-				session.worldState,
-				(response as z.infer<typeof refereeResponseSchema>).actionValid,
-			)
+		const statResolution = isRefereeResponse && !refereeRejectedAction
+			? this.#resolveStatChanges(outcome.statProposals, session.worldState, true)
 			: { changes: [] as ResolvedStatChange[], values: {}, reasons: [] as string[] };
-		const refereeRejectedAction =
-			isRefereeResponse && !(response as z.infer<typeof refereeResponseSchema>).actionValid;
-		if (refereeRejectedAction) {
-			statResolution.reasons.unshift(
-				`Referee rejected the action: ${(response as z.infer<typeof refereeResponseSchema>).consequence}`,
-			);
-		}
+		const rejectionReason = refereeRejectedAction
+			? [`Referee rejected the action: ${outcome.narrativeText}`]
+			: [];
 
-		// 8. Update tension and consider no more than one predicate- and cooldown-eligible event.
-		this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
-		const activeFactIds = snapshot.facts.map((fact) => fact.id);
-		const eligibleEvents = await this.#eventRegistry.eligible(
-			session.level,
-			context.tags,
-			activeFactIds,
-		);
-		const triggeredEvent = this.#tracker.maybeTrigger(
-			input.tick,
-			session.notoriety,
-			session.level,
-			eligibleEvents,
-			this.#rng,
-			{ tags: context.tags, activeFactIds },
-		);
-		const completedNarrative = triggeredEvent
-			? `${narrativeText}\n\n${triggeredEvent.promptFragment}`
-			: narrativeText;
+		// 8. Infer beat and gate an event using a cloned tracker so stale commits cannot consume cooldowns.
+		const pacingState = parsePacingState(session.pacing);
+		const currentFactsById = new Map(snapshot.facts.map((fact) => [fact.id, fact]));
+		const resolvedFacts = resolvedFactIds.flatMap((id) => {
+			const fact = currentFactsById.get(id);
+			return fact ? [{ id, priorityWeight: fact.priorityWeight, isPermanent: fact.permanent }] : [];
+		});
+		const knownResolvedFactIds = new Set(resolvedFacts.map((fact) => fact.id));
+		const pacingDecision = await this.#decidePacingEvent(input, context, session, pacingState, {
+			activeFactIds: [
+				...snapshot.facts
+					.filter((fact) => !resolvedFactIds.includes(fact.id))
+					.map((fact) => fact.id),
+				...newPinnedFacts.map((fact) => fact.id),
+			],
+			newFacts: newPinnedFacts.map((fact) => ({
+				id: fact.id,
+				priorityWeight: fact.priorityWeight,
+				isPermanent: fact.permanent,
+			})),
+			resolvedFacts,
+			unknownResolvedFactIds: resolvedFactIds.filter((id) => !knownResolvedFactIds.has(id)),
+			signalsAvailable: true,
+			actionRejected: refereeRejectedAction,
+		});
+		const triggeredEvent = pacingDecision.event;
+		const nextPacingState = pacingDecision.nextPacing;
+		let eventText = triggeredEvent?.promptFragment ?? null;
+		if (triggeredEvent && this.#pacingConfig.realizeEventsWithModel) {
+			eventText = await realizeEventText(this.#llm, {
+				narrativeText: outcome.narrativeText,
+				event: triggeredEvent,
+				location: context.location,
+				entities: query.entities,
+				phase: nextPacingState.phase,
+			}) ?? triggeredEvent.promptFragment;
+		}
+		const completedNarrative = eventText === null
+			? outcome.narrativeText
+			: `${outcome.narrativeText}\n\n${eventText}`;
 
 		// 9. Stage every database and ledger mutation; commit performs the DB CAS then one in-memory batch.
 		const playerTurn: TurnPayload = {
@@ -303,22 +400,32 @@ export class NarrativeDirector {
 			summary: this.#oneSentence(completedNarrative),
 			involvedEntities: [...new Set(query.entities)],
 			sourceFactIds: newPinnedFacts.map((fact) => fact.id),
-			confidence: isRefereeResponse && !(response as z.infer<typeof refereeResponseSchema>).actionValid
-				? 0.5
-				: 0.9,
+			confidence: refereeRejectedAction ? 0.5 : 0.9,
 		};
 		const turnResult: TurnResult = {
 			sessionId: input.sessionId,
 			narrativeText: completedNarrative,
-			refereeRejected: statResolution.reasons.length > 0,
-			rejectionReason: statResolution.reasons,
+			status: refereeRejectedAction ? "ACTION_REJECTED" : "OK",
+			refereeRejected: refereeRejectedAction,
+			rejectionReason,
+			statWarnings: statResolution.reasons,
 			statChanges: statResolution.values,
-			worldStateChanges: isRefereeResponse
-				? {}
-				: (response as z.infer<typeof storytellerResponseSchema>).worldStateChanges,
+			worldStateChanges: outcome.worldStateChanges,
 			triggeredEvent,
 			ledgerVersion: beginVersion + 1,
 			createdAtMs: this.#clock(),
+			retrievalWarnings,
+			...(this.#pacingConfig.enabled && pacingDecision.beat
+				? {
+					pacing: {
+						phase: nextPacingState.phase,
+						beat: pacingDecision.beat.beat,
+						permission: pacingDecision.beat.permission,
+						reasons: pacingDecision.reasons,
+						eventAction: pacingDecision.action,
+					},
+				}
+				: {}),
 		};
 		const transaction = new NarrativeTransaction({
 			sessionId: input.sessionId,
@@ -338,6 +445,9 @@ export class NarrativeDirector {
 				await writer.appendTurns(input.sessionId, [playerTurn, directorTurn]);
 				await writer.applyStatChanges(input.sessionId, statResolution.changes);
 				await writer.saveTurnResult(input.sessionId, turnResult);
+				if (this.#pacingConfig.enabled) {
+					await writer.savePacingState(input.sessionId, nextPacingState);
+				}
 				if (triggeredEvent) {
 					const resolvedAtSeconds = input.tick * context.tickSeconds;
 					const readyAtSeconds = resolvedAtSeconds + triggeredEvent.cooldownSeconds;
@@ -347,9 +457,12 @@ export class NarrativeDirector {
 					await writer.saveGlobalEventCooldown(input.sessionId, globalReadyAtSeconds);
 				}
 			},
-			afterCommit: triggeredEvent
-				? [() => this.#tracker.onEventResolved(input.tick, context.tickSeconds, triggeredEvent.baseIntensity)]
-				: [],
+			afterCommit: [() => {
+				this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+				if (triggeredEvent) {
+					this.#tracker.recordTriggeredEvent(triggeredEvent, input.tick, context.tickSeconds);
+				}
+			}],
 		});
 		const committedVersion = await this.#ledger.commit(transaction);
 
@@ -358,15 +471,65 @@ export class NarrativeDirector {
 	}
 
 	/**
-	 * Evaluates tension and event-trigger rules for one turn without any model call.
-	 * Intended for a caller (such as a Campaign's own Gemini-backed narration) that
-	 * supplies its own RAG-retrieved context and writes its own player-facing prose;
-	 * this method never generates narrative text and commits only when an event fires.
+	 * Previews pacing and event delivery for an external narration caller without changing persistent or tracker state.
 	 * @param input Validated player turn identifying the session and tick.
-	 * @param context Scene tension and tag metadata, informed by the caller's RAG retrieval.
-	 * @param evaluationContext Optional current Campaign level and RAG-retrieved active facts for event predicates.
-	 * @returns The event triggered this turn (at most one), or null.
-	 * @throws StaleStateError when another turn commits from the same earlier version.
+	 * @param context Scene tension and tag metadata.
+	 * @param evaluationContext Optional campaign level, active facts, and current-turn signals.
+	 * @returns The event decision and next pacing state for atomic caller commit.
+	 */
+	async previewDynamicEvent(
+		input: PlayerInput,
+		context: NarrativeContext,
+		evaluationContext: DynamicEventEvaluationContext = {},
+	): Promise<DynamicEventPreview> {
+		const beginVersion = this.#ledger.version();
+		const session = await this.#repository.loadSession(input.sessionId);
+		if (!session) {
+			throw new Error("Narrative session was not found");
+		}
+		const turnSignals = evaluationContext.turnSignals;
+		const newFacts = (turnSignals?.newFactWeights ?? []).map((priorityWeight, index) => ({
+			id: `EXTERNAL_NEW_${index}`,
+			priorityWeight,
+		}));
+		const resolvedFacts = (turnSignals?.resolvedFactWeights ?? []).map((priorityWeight, index) => ({
+			id: `EXTERNAL_RESOLVED_${index}`,
+			priorityWeight,
+		}));
+		const pacing = parsePacingState(session.pacing);
+		const result = await this.#decidePacingEvent(
+			input,
+			context,
+			{
+				...session,
+				level: evaluationContext.level ?? session.level,
+			},
+			pacing,
+			{
+				activeFactIds: [...new Set(evaluationContext.activeFactIds ?? [])],
+				newFacts,
+				resolvedFacts,
+				unknownResolvedFactIds: [],
+				signalsAvailable: turnSignals !== undefined,
+				actionRejected: turnSignals?.actionRejected === true,
+			},
+		);
+		return {
+			event: result.event,
+			pacing: result.nextPacing,
+			action: result.action,
+			ledgerVersion: beginVersion,
+		};
+	}
+
+	/**
+	 * Backward-compatible wrapper around the external event preview and commit flow.
+	 * @param input Validated player turn identifying the session and tick.
+	 * @param context Scene tension and tag metadata.
+	 * @param evaluationContext Optional campaign level, active facts, and current-turn signals.
+	 * @param options Set `commit: false` only for compatibility; prefer previewDynamicEvent and commitDynamicEventEvaluation.
+	 * @returns The event selected for the turn, or null.
+	 * @deprecated Use previewDynamicEvent followed by commitDynamicEventEvaluation.
 	 */
 	async evaluateDynamicEvent(
 		input: PlayerInput,
@@ -374,69 +537,40 @@ export class NarrativeDirector {
 		evaluationContext: DynamicEventEvaluationContext = {},
 		options: { commit?: boolean } = {},
 	): Promise<DynamicEvent | null> {
-		const beginVersion = this.#ledger.version();
-		const session = await this.#repository.loadSession(input.sessionId);
-		if (!session) {
-			throw new Error("Narrative session was not found");
+		const preview = await this.previewDynamicEvent(input, context, evaluationContext);
+		if (options.commit !== false) {
+			await this.commitDynamicEventEvaluation(input, context, preview);
 		}
-
-		const eventLevel = evaluationContext.level ?? session.level;
-		const activeFactIds = [...new Set(evaluationContext.activeFactIds ?? [])];
-		const tracker = options.commit === false ? this.#tracker.clone() : this.#tracker;
-		tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
-		const eligibleEvents = await this.#eventRegistry.eligible(eventLevel, context.tags, activeFactIds);
-		const triggeredEvent = tracker.maybeTrigger(
-			input.tick,
-			session.notoriety,
-			eventLevel,
-			eligibleEvents,
-			this.#rng,
-			{ tags: context.tags, activeFactIds },
-		);
-		if (!triggeredEvent) {
-			return null;
-		}
-		if (options.commit === false) {
-			return triggeredEvent;
-		}
-
-		const transaction = new NarrativeTransaction({
-			sessionId: input.sessionId,
-			beginVersion,
-			ledger: this.#ledger,
-			repository: this.#repository,
-			batch: { factsToPin: [], resolvedFactIds: [], ledgerEntries: [], turns: [] },
-			persist: async (writer) => {
-				const resolvedAtSeconds = input.tick * context.tickSeconds;
-				const readyAtSeconds = resolvedAtSeconds + triggeredEvent.cooldownSeconds;
-				await writer.saveEventCooldown(input.sessionId, triggeredEvent, readyAtSeconds);
-				const globalReadyAtSeconds =
-					resolvedAtSeconds + this.#config.tension.refractoryBaseSeconds * triggeredEvent.baseIntensity;
-				await writer.saveGlobalEventCooldown(input.sessionId, globalReadyAtSeconds);
-			},
-			afterCommit: [() => this.#tracker.onEventResolved(input.tick, context.tickSeconds, triggeredEvent.baseIntensity)],
-		});
-		await this.#ledger.commit(transaction);
-
-		return triggeredEvent;
+		return preview.event;
 	}
 
 	/**
-	 * Commits tension and an optional previously previewed event after its caller's turn succeeds.
+	 * Commits a previewed pacing decision and its event cooldowns after the external caller accepts its turn.
+	 * Passing a bare event or null remains supported for legacy callers.
 	 * @param input Validated player turn identifying the session and tick.
 	 * @param context The same scene context used to preview the event.
-	 * @param event Event returned by evaluateDynamicEvent with commit disabled.
+	 * @param eventOrPreview Event or preview returned by the evaluation methods.
+	 * @throws StaleStateError when another turn commits from the same earlier version.
 	 */
 	async commitDynamicEventEvaluation(
 		input: PlayerInput,
 		context: NarrativeContext,
-		event: DynamicEvent | null,
+		eventOrPreview: DynamicEvent | DynamicEventPreview | null,
 	): Promise<void> {
-		this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
-		if (!event) {
+		const preview = isDynamicEventPreview(eventOrPreview) ? eventOrPreview : null;
+		const event: DynamicEvent | null = isDynamicEventPreview(eventOrPreview)
+			? eventOrPreview.event
+			: eventOrPreview;
+		if (!preview && !event) {
+			this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
 			return;
 		}
-		const beginVersion = this.#ledger.version();
+		if (preview && !this.#pacingConfig.enabled && !event) {
+			this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+			return;
+		}
+
+		const beginVersion = preview?.ledgerVersion ?? this.#ledger.version();
 		const transaction = new NarrativeTransaction({
 			sessionId: input.sessionId,
 			beginVersion,
@@ -444,16 +578,150 @@ export class NarrativeDirector {
 			repository: this.#repository,
 			batch: { factsToPin: [], resolvedFactIds: [], ledgerEntries: [], turns: [] },
 			persist: async (writer) => {
-				const resolvedAtSeconds = input.tick * context.tickSeconds;
-				await writer.saveEventCooldown(input.sessionId, event, resolvedAtSeconds + event.cooldownSeconds);
-				await writer.saveGlobalEventCooldown(
-					input.sessionId,
-					resolvedAtSeconds + this.#config.tension.refractoryBaseSeconds * event.baseIntensity,
-				);
+				if (preview && this.#pacingConfig.enabled) {
+					await writer.savePacingState(input.sessionId, preview.pacing);
+				}
+				if (event) {
+					const resolvedAtSeconds = input.tick * context.tickSeconds;
+					await writer.saveEventCooldown(input.sessionId, event, resolvedAtSeconds + event.cooldownSeconds);
+					await writer.saveGlobalEventCooldown(
+						input.sessionId,
+						resolvedAtSeconds + this.#config.tension.refractoryBaseSeconds * event.baseIntensity,
+					);
+				}
 			},
-			afterCommit: [() => this.#tracker.recordTriggeredEvent(event, input.tick, context.tickSeconds)],
+			afterCommit: [() => {
+				this.#tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+				if (event) {
+					this.#tracker.recordTriggeredEvent(event, input.tick, context.tickSeconds);
+				}
+			}],
 		});
 		await this.#ledger.commit(transaction);
+	}
+
+	/** Shares beat inference, event gating, and pacing advancement across internal and external callers. */
+	async #decidePacingEvent(
+		input: PlayerInput,
+		context: NarrativeContext,
+		session: NarrativeSessionState,
+		pacingState: PacingState,
+		signals: PacingTurnSignals,
+	): Promise<PacingDecisionResult> {
+		const tracker = this.#tracker.clone();
+		tracker.updateTension(context.rawTension, input.tick, context.tickSeconds);
+		if (signals.actionRejected) {
+			return {
+				beat: null,
+				event: null,
+				action: "NONE",
+				nextPacing: pacingState,
+				reasons: ["Turn signals indicate that the action was rejected; pacing was left unchanged."],
+			};
+		}
+
+		const eligibleEvents = await this.#eventRegistry.eligible(
+			session.level,
+			context.tags,
+			signals.activeFactIds,
+		);
+		if (!this.#pacingConfig.enabled) {
+			const event = tracker.maybeTrigger(
+				input.tick,
+				session.notoriety,
+				session.level,
+				eligibleEvents,
+				this.#rng,
+				{ tags: context.tags, activeFactIds: signals.activeFactIds },
+			);
+			return {
+				beat: null,
+				event,
+				action: event ? "DELIVER" : "NONE",
+				nextPacing: pacingState,
+				reasons: [],
+			};
+		}
+
+		const beat = inferBeat({
+			tags: context.tags,
+			location: context.location,
+			entities: [...new Set(context.entities)],
+			timePhase: context.timePhase,
+			inputType: input.type,
+			newFacts: signals.newFacts,
+			resolvedFacts: signals.resolvedFacts,
+			unknownResolvedFactIds: signals.unknownResolvedFactIds,
+			previous: {
+				location: pacingState.lastLocation,
+				recentBeats: pacingState.recentBeats,
+				recentEntitySets: pacingState.recentEntitySets,
+				lastProtectedTick: pacingState.lastPlotProtectedStoryTurn,
+				storyTurn: pacingState.storyTurn + 1,
+				lastEstablishingStoryTurn: pacingState.lastEstablishingStoryTurn,
+				lastEstablishingBeat: pacingState.lastEstablishingBeat,
+			},
+			tracker: { tension: tracker.tension, lowTension: tracker.lowTension },
+			signalsAvailable: signals.signalsAvailable,
+		}, this.#pacingConfig);
+		const decision = decideEventDelivery({
+			state: pacingState,
+			beat,
+			tracker,
+			eligibleEvents,
+			nowTick: input.tick,
+			notoriety: session.notoriety,
+			level: session.level,
+			predicateContext: { tags: context.tags, activeFactIds: signals.activeFactIds },
+			rng: this.#rng,
+		}, this.#pacingConfig);
+		const nextPacing = {
+			...advancePacing(pacingState, {
+				beat,
+				tension: tracker.tension,
+				lowTension: tracker.lowTension,
+				deliveredEvent: decision.event
+					? {
+						id: decision.event.id,
+						category: decision.event.category,
+						intensity: decision.event.baseIntensity,
+					}
+					: null,
+				resolvedPlotThisTurn: signals.resolvedFacts.some(
+					(fact) => fact.priorityWeight >= this.#pacingConfig.plotFactWeightMin,
+				),
+				location: context.location,
+				entities: [...new Set(context.entities)],
+			}, this.#pacingConfig),
+			pending: decision.nextPending,
+		};
+		const priorRelaxationTurns = pacingState.storyTurn - pacingState.phaseSinceStoryTurn;
+		const nextRelaxationTurns = nextPacing.storyTurn - nextPacing.phaseSinceStoryTurn;
+		if (
+			pacingState.phase === "RELAXATION" &&
+			nextPacing.phase === "RELAXATION" &&
+			priorRelaxationTurns <= 30 &&
+			nextRelaxationTurns > 30
+		) {
+			console.warn("Narrative pacing remained in RELAXATION for more than 30 story turns.", {
+				sessionId: input.sessionId,
+				storyTurn: nextPacing.storyTurn,
+				turnsInRelaxation: nextRelaxationTurns,
+				beat: beat.beat,
+				permission: beat.permission,
+			});
+		}
+		const reasons = [...beat.reasons];
+		if (decision.action === "DEFER") {
+			reasons.push("An eligible event was deferred until the beat permits delivery.");
+		}
+		return {
+			beat,
+			event: decision.event,
+			action: decision.action,
+			nextPacing,
+			reasons,
+		};
 	}
 
 	/** Builds the current structured retrieval query from input and scene context. */
@@ -487,8 +755,8 @@ export class NarrativeDirector {
 				entities: [...fact.who],
 			});
 		}
-		for (const entry of history) {
-			const id = `LEDGER_${entry.timestampTick}_${documents.size}`;
+		history.forEach((entry, index) => {
+			const id = `LEDGER_${entry.timestampTick}_${index}`;
 			const entryTickMs = nowMs - Math.max(0, input.tick - entry.timestampTick) * context.tickSeconds * 1000;
 			documents.set(id, {
 				id,
@@ -498,7 +766,7 @@ export class NarrativeDirector {
 				tick: entryTickMs,
 				entities: [...entry.involvedEntities],
 			});
-		}
+		});
 		return documents;
 	}
 
@@ -506,45 +774,29 @@ export class NarrativeDirector {
 	async #completeWithOneRetry(
 		prompt: RoutedPrompt,
 		userMessage: string,
-	): Promise<{ success: true; data: ModelResponse } | { success: false; raw: string; reason: string }> {
-		let raw = "";
-		let failureReason = "Model returned no response";
-		for (let attempt = 0; attempt < DIRECTOR_MODEL_ATTEMPT_LIMIT; attempt += 1) {
-			const systemPrompt = attempt === 0
-				? prompt.systemPrompt
-				: `${prompt.systemPrompt}\n\n${MODEL_RETRY_INSTRUCTION}`;
-			try {
-				raw = await this.#llm.complete(systemPrompt, userMessage, prompt.schema);
-			} catch (error) {
-				// The provider already exhausted its own retry/fallback policy; looping again would repeat a failure it cannot recover from.
-				return { success: false, raw, reason: `Model request failed: ${this.#errorMessage(error)}` };
-			}
-			const validation = this.#parseResponse(prompt, raw);
-			if (validation.success) {
-				return validation;
-			}
-			failureReason = validation.reason;
+	): Promise<{ success: true; response: ParsedResponse } | { success: false; raw: string; reason: string }> {
+		if (prompt.kind === "referee") {
+			const completion = await completeWithSchemaRetry(
+				this.#llm,
+				prompt.systemPrompt,
+				userMessage,
+				refereeResponseSchema,
+				DIRECTOR_MODEL_ATTEMPT_LIMIT,
+			);
+			return completion.success
+				? { success: true, response: { kind: "referee", data: completion.data } }
+				: completion;
 		}
-		return { success: false, raw, reason: failureReason };
-	}
-
-	/** Safely parses and validates model JSON without throwing on model-controlled content. */
-	#parseResponse(prompt: RoutedPrompt, raw: string): ParseResult {
-		let decoded: unknown;
-		try {
-			decoded = JSON.parse(stripJsonFences(raw));
-		} catch {
-			return { success: false, reason: "Model response was not valid JSON" };
-		}
-		const result = prompt.schema.safeParse(decoded);
-		if (!result.success) {
-			const reasons = result.error.issues.map((issue) => {
-				const path = issue.path.map(String).join(".");
-				return path ? `${path}: ${issue.message}` : issue.message;
-			});
-			return { success: false, reason: `Model response did not match its schema: ${reasons.join("; ")}` };
-		}
-		return { success: true, data: result.data };
+		const completion = await completeWithSchemaRetry(
+			this.#llm,
+			prompt.systemPrompt,
+			userMessage,
+			storytellerResponseSchema,
+			DIRECTOR_MODEL_ATTEMPT_LIMIT,
+		);
+		return completion.success
+			? { success: true, response: { kind: "storyteller", data: completion.data } }
+			: completion;
 	}
 
 	/** Validates model stat proposals against server-owned rules and computes bounded values. */
@@ -627,8 +879,10 @@ export class NarrativeDirector {
 		return {
 			sessionId,
 			narrativeText: raw,
+			status: "MODEL_FAILED",
 			refereeRejected: true,
 			rejectionReason,
+			statWarnings: [],
 			statChanges: {},
 			worldStateChanges: {},
 			triggeredEvent: null,
@@ -637,8 +891,4 @@ export class NarrativeDirector {
 		};
 	}
 
-	/** Narrows unknown provider failures to a readable message. */
-	#errorMessage(error: unknown): string {
-		return error instanceof Error ? error.message : "Unknown provider error";
-	}
 }

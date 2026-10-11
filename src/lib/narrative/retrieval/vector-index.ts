@@ -7,6 +7,8 @@ export interface Embedder {
 	embed(text: string): Promise<Float32Array>;
 	/** Number of components in each embedding vector. */
 	readonly dim: number;
+	/** Stable provider model identifier when the embedder exposes one. */
+	readonly modelId?: string;
 }
 
 /** Result from nearest-neighbor search in the in-memory vector index. */

@@ -12,6 +12,7 @@ describe("NarrativeRepository contract", () => {
 			appendTurns: async () => { writes.push("turns"); },
 			applyStatChanges: async () => { writes.push("stats"); },
 			saveTurnResult: async () => { writes.push("result"); },
+			savePacingState: async () => { writes.push("pacing"); },
 			saveEventCooldown: async () => { writes.push("cooldown"); },
 			saveGlobalEventCooldown: async () => { writes.push("global-cooldown"); },
 		};

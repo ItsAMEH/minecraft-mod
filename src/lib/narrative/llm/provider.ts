@@ -160,6 +160,7 @@ export function createGeminiEmbedder(
 	const client = getSharedGeminiClient(apiKey);
 	return {
 		dim,
+		modelId: GEMINI_EMBEDDING_MODEL,
 		async embed(text: string): Promise<Float32Array> {
 			const response = await client.embedContent({
 				model: GEMINI_EMBEDDING_MODEL,

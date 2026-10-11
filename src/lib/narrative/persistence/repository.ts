@@ -7,6 +7,7 @@ import type {
 	TurnPayload,
 } from "@/lib/narrative/domain/types";
 import type { DynamicEvent } from "@/lib/narrative/events/registry";
+import type { PacingState } from "@/lib/narrative/pacing/state";
 import type {
 	NarrativeSessionState,
 	ResolvedStatChange,
@@ -27,6 +28,7 @@ export interface NarrativeWriteTransaction {
 	appendTurns(sessionId: string, turns: TurnPayload[]): Promise<void>;
 	applyStatChanges(sessionId: string, changes: ResolvedStatChange[]): Promise<void>;
 	saveTurnResult(sessionId: string, result: TurnResult): Promise<void>;
+	savePacingState(sessionId: string, state: PacingState): Promise<void>;
 	saveEventCooldown(sessionId: string, event: DynamicEvent, readyAtSeconds: number): Promise<void>;
 	saveGlobalEventCooldown(sessionId: string, readyAtSeconds: number): Promise<void>;
 }

@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 	createNarrativeSession: vi.fn(),
 	retrieveRelevantHistory: vi.fn(),
 	retrieveRelevantFacts: vi.fn(),
-	evaluateDynamicEvent: vi.fn(),
+	previewDynamicEvent: vi.fn(),
 	commitDynamicEventEvaluation: vi.fn(),
 	generateGeminiContentWithFallback: vi.fn(),
 }));
@@ -51,7 +51,7 @@ vi.mock("@/lib/ai/persistFacts", () => ({
 
 vi.mock("@/lib/narrative/server/container", () => ({
 	getDirector: async () => ({
-		evaluateDynamicEvent: mocks.evaluateDynamicEvent,
+		previewDynamicEvent: mocks.previewDynamicEvent,
 		commitDynamicEventEvaluation: mocks.commitDynamicEventEvaluation,
 	}),
 }));
@@ -149,9 +149,14 @@ describe("Campaign chat narrative integration", () => {
 		mocks.retrieveRelevantFacts.mockResolvedValue([
 			"[[FACT:FACT_RAG]] Mira met a masked navigator.",
 		]);
-		mocks.evaluateDynamicEvent.mockResolvedValue({
-			id: "OMEN",
-			promptFragment: "A bell rings from beneath the harbor.",
+		mocks.previewDynamicEvent.mockResolvedValue({
+			event: {
+				id: "OMEN",
+				promptFragment: "A bell rings from beneath the harbor.",
+			},
+			pacing: {},
+			action: "DELIVER",
+			ledgerVersion: 0,
 		});
 		mocks.unpooledTransaction.mockImplementation(
 			async (operation: (client: typeof transactionClient) => Promise<unknown>) => operation(transactionClient),
@@ -177,11 +182,10 @@ describe("Campaign chat narrative integration", () => {
 		expect(response.status).toBe(200);
 		expect(streamText).toContain("The Dungeon Master is composing a response...");
 		expect(streamText).toContain("Response validated. Preparing campaign updates...");
-		expect(mocks.evaluateDynamicEvent).toHaveBeenCalledWith(
+		expect(mocks.previewDynamicEvent).toHaveBeenCalledWith(
 			expect.objectContaining({ sessionId: "SESSION_A", tick: 1 }),
 			expect.objectContaining({ entities: expect.arrayContaining(["Mira", "masked navigator"]) }),
 			expect.objectContaining({ level: 4, activeFactIds: ["FACT_RAG"] }),
-			{ commit: false },
 		);
 		expect(mocks.commitDynamicEventEvaluation).toHaveBeenCalledTimes(1);
 		expect(mocks.generateGeminiContentWithFallback).toHaveBeenCalledTimes(1);
@@ -315,7 +319,7 @@ describe("Campaign chat narrative integration", () => {
 			`Action:\n${playerInput.action}\n\nSpoken dialogue:\n${playerInput.dialogue}`,
 			expect.any(Object),
 		);
-		expect(mocks.evaluateDynamicEvent.mock.calls[0][0]).toMatchObject({
+		expect(mocks.previewDynamicEvent.mock.calls[0][0]).toMatchObject({
 			rawText: `Action:\n${playerInput.action}\n\nSpoken dialogue:\n${playerInput.dialogue}`,
 		});
 		expect(transactionClient.message.create).toHaveBeenNthCalledWith(
