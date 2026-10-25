@@ -1,0 +1,71 @@
+flowchart TD
+    Start(["WHEN the player sends a message"]) --> Check["CHECK sign-in, campaign access, and whose turn it is"]
+    Check --> Allowed{"May this player act now?"}
+    Allowed -- "No" --> Explain["SHOW why they cannot act"]
+    Allowed -- "Yes" --> Reserve["RESERVE the campaign so replies do not overlap"]
+    Reserve --> Recent["GATHER recent story messages and the campaign summary"]
+    Reserve --> SearchInput["BUILD a search from the action and spoken dialogue<br/>Keep private thought out of the search"]
+
+    subgraph RAG["RAG: find useful details from the campaign's past"]
+        SearchInput --> SearchHistory["SEARCH older story messages"]
+        SearchInput --> SearchFacts["SEARCH unresolved campaign facts"]
+        SearchHistory --> HistoryWords["MATCH words in older messages"]
+        SearchHistory --> HistoryMeaning["FIND similar meaning"]
+        SearchFacts --> FactWords["MATCH words in facts"]
+        SearchFacts --> FactMeaning["FIND similar meaning"]
+        HistoryWords --> RankHistory["COMBINE rankings; favor newer messages"]
+        HistoryMeaning --> RankHistory
+        FactWords --> RankFacts["COMBINE rankings; favor useful, recent facts"]
+        FactMeaning --> RankFacts
+        RankHistory --> PickHistory["PICK up to 6 older messages"]
+        RankFacts --> PickFacts["PICK up to 8 unresolved facts"]
+        PickHistory --> Memory["ADD the selected messages and facts to the story context"]
+        PickFacts --> Memory
+        PickFacts --> DirectorSignals["PASS retrieved fact IDs and names to the Director"]
+        SemanticNote["Meaning search is a best-effort extra; word matching still works if it is unavailable"]
+        SemanticNote -.-> HistoryMeaning
+        SemanticNote -.-> FactMeaning
+    end
+
+    subgraph DIRECTOR["NarrativeDirector: guide story pacing"]
+        DirectorInput["CHECK the scene, campaign level, tension,<br/>and retrieved fact IDs or names"]
+        DirectorInput --> Beat["INFER the current story moment and check which events fit"]
+        Beat --> Cooldown["RESPECT event timing and cooldowns"]
+        Cooldown --> EventReady{"Should an event happen now?"}
+        EventReady -- "Yes" --> Cue["MAKE a short event hint for the AI"]
+        EventReady -- "No" --> NoCue["CONTINUE without an event hint"]
+        DirectorFail["This check does not write the story; if it fails, log it and continue without a hint"]
+    end
+
+    DirectorSignals --> DirectorInput
+    Memory --> Prompt
+    Recent --> Prompt
+    Cue --> Prompt
+    NoCue --> Prompt
+    DirectorFail -.-> Prompt
+
+    Prompt["GIVE Gemini recent story, selected memories, game details,<br/>player input, and any event hint<br/>Gemini is told not to reveal private thought or give it to NPCs"] --> Reply["ASK Gemini to write the next story response and game updates"]
+    Reply --> Valid{"Is the reply valid?"}
+    Valid -- "Temporary problem" --> Retry["TRY a backup AI or try again"]
+    Retry --> Reply
+    Valid -- "Needs fixing" --> Correct["ASK Gemini to fix the reply format"]
+    Correct --> Reply
+    Valid -- "Yes" --> Save["SAVE story, facts, rewards, and game updates together"]
+    Save --> CommitDirector["SAVE the Director's pacing and event cooldowns"]
+    CommitDirector --> Show["SHOW the story and updates to the player"]
+    Valid -- "Cannot continue" --> Error["SHOW an error; do not save partial updates"]
+
+    Explain --> Done(["DONE"])
+    Show --> Done
+    Error --> Done
+
+    classDef startEnd fill:#e7f0ff,stroke:#4778c7,color:#172b4d,stroke-width:2px;
+    classDef action fill:#ffffff,stroke:#98a6b8,color:#1d2939,stroke-width:1px;
+    classDef decision fill:#fff4d6,stroke:#d6a33b,color:#33270e,stroke-width:1.5px;
+    classDef rag fill:#eaf5ff,stroke:#6e9dca,color:#183c5a,stroke-width:1px;
+    classDef director fill:#f2ecff,stroke:#9475c4,color:#352451,stroke-width:1px;
+    class Start,Done startEnd;
+    class Allowed,EventReady,Valid decision;
+    class Check,Explain,Reserve,Recent,SearchInput,Prompt,Reply,Retry,Correct,Save,CommitDirector,Show,Error,Memory,DirectorFail action;
+    class SearchHistory,SearchFacts,HistoryWords,HistoryMeaning,FactWords,FactMeaning,RankHistory,RankFacts,PickHistory,PickFacts,DirectorSignals,SemanticNote rag;
+    class DirectorInput,Beat,Cooldown,Cue,NoCue director;

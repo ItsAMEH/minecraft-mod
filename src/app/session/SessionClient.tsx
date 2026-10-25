@@ -217,6 +217,7 @@ export default function SessionClient({
 	const initializedCampaign = useRef<string | null>(null);
 	const chatRequestAbortController = useRef<AbortController | null>(null);
 	const messageInputRef = useRef<HTMLTextAreaElement>(null);
+	const additionalInputDetailsRef = useRef<HTMLDetailsElement>(null);
 	const logEndRef = useRef<HTMLDivElement>(null);
 	const inventoryPropVersion = JSON.stringify({ items: character.inventoryItems, currency: character.currency });
 	const freshServerInventory = clientInventoryState?.source === inventoryPropVersion
@@ -339,6 +340,9 @@ export default function SessionClient({
 		};
 		if ((!playerInput.action && !playerInput.thought && !playerInput.dialogue) || isSending) {
 			return;
+		}
+		if (additionalInputDetailsRef.current) {
+			additionalInputDetailsRef.current.open = false;
 		}
 		const transcriptContent = serializePlayerInputTranscript(playerInput);
 
@@ -622,7 +626,7 @@ export default function SessionClient({
 									placeholder="What does your character do?"
 									className="min-h-12 max-h-48 w-full resize-none overflow-y-hidden bg-transparent px-4 py-3 text-sm leading-6 text-white outline-none placeholder:text-slate-600 disabled:opacity-60"
 								/>
-								<details className="border-t border-slate-800 bg-slate-950/60">
+								<details ref={additionalInputDetailsRef} className="border-t border-slate-800 bg-slate-950/60">
 									<summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-amber-200">Add private thought or spoken dialogue</summary>
 									<div className="grid gap-3 px-3 pb-3 pt-1">
 										<label htmlFor="private-thought" className="text-xs font-semibold uppercase tracking-wider text-slate-400">Private thought</label>
